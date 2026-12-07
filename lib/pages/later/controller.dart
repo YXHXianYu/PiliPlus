@@ -47,12 +47,8 @@ mixin BaseLaterController
 
   // single
   // 睡前防刷定制：移除单个视频时不再弹确认框，直接删除
-  Future<void> toViewDel(
-    BuildContext context,
-    int index,
-    int? aid,
-  ) async {
-    final res = await UserHttp.toViewDel(aids: aid.toString());
+  Future<void> toViewDel(BuildContext context, int index, int aid) async {
+    final res = await UserHttp.toViewDel(aids: aid);
     if (res.isSuccess) {
       loadingState
         ..value.data!.removeAt(index)

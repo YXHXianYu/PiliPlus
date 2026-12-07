@@ -8,7 +8,6 @@ import 'package:PiliPlus/pages/main/controller.dart';
 import 'package:PiliPlus/services/account_service.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/wbi_sign.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -55,11 +54,10 @@ class HomeController extends GetxController
   }
 
   @override
-  Future<void> onRefresh() {
-    return controller.onRefresh().catchError((e) {
-      if (kDebugMode) debugPrint(e.toString());
-    });
-  }
+  Future<void> onRefresh() => controller.onRefresh();
+
+  @override
+  Future<void> showRefresh() => controller.showRefresh();
 
   void setTabConfig() {
     // 睡前防刷定制：首页固定为追番/稍后再看/历史记录，忽略持久化的 tab 配置
