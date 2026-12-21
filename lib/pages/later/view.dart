@@ -70,46 +70,19 @@ class _LaterPageState extends State<LaterPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final padding = MediaQuery.viewPaddingOf(context);
     return Obx(
       () {
         final enableMultiSelect = _baseCtr.enableMultiSelect.value;
-        final fab = Padding(
-          padding: .only(
-            right: kFloatingActionButtonMargin + padding.right,
-            bottom: kFloatingActionButtonMargin + padding.bottom,
-          ),
+        final fab = ViewSafeArea.fab(
+          minRight: kFloatingActionButtonMargin,
+          minBottom: kFloatingActionButtonMargin,
           child: Obx(
             () => currCtr().loadingState.value.isSuccess
-                ? AnimatedSlide(
-                    offset: _baseCtr.isPlayAll.value
-                        ? Offset.zero
-                        : const Offset(0.75, 0),
-                    duration: const Duration(milliseconds: 120),
-                    child: GestureDetector(
-                      onHorizontalDragDown: (details) =>
-                          _baseCtr.dx = details.localPosition.dx,
-                      onHorizontalDragStart: (details) =>
-                          _baseCtr.setIsPlayAll(
-                            details.localPosition.dx < _baseCtr.dx,
-                          ),
-                      child: FloatingActionButton.extended(
-                        onPressed: () {
-                          if (_baseCtr.isPlayAll.value) {
-                            currCtr().toViewPlayAll();
-                          } else {
-                            _baseCtr.setIsPlayAll(true);
-                          }
-                        },
-                        label: const Text('播放全部'),
-                        icon: const Icon(Icons.playlist_play),
-                      ),
-                    ),
-                  )
+                ? _baseCtr.playAllBtn(currCtr().toViewPlayAll)
                 : const SizedBox.shrink(),
           ),
         );
-        final body = ViewSafeArea(
+        final body = ViewSafeArea.horizontal(
           child: Column(
             children: [
               TabBar(
@@ -154,26 +127,19 @@ class _LaterPageState extends State<LaterPage>
             }
           },
           // 睡前防刷定制：嵌入首页时无 AppBar，多选模式下仍提供操作栏
-          child: widget.embedded
-              ? Scaffold(
-                  floatingActionButton: fab,
-                  body: Column(
-                    children: [
-                      if (enableMultiSelect)
-                        MultiSelectAppBarWidget(
-                          visible: true,
-                          ctr: currCtr(),
-                          child: AppBar(),
-                        ),
-                      Expanded(child: body),
-                    ],
-                  ),
-                )
-              : SimpleScaffold(
-                  appBar: _buildAppbar(enableMultiSelect),
-                  fab: fab,
-                  body: body,
-                ),
+          child: SimpleScaffold(
+            appBar: widget.embedded
+                ? (enableMultiSelect
+                    ? MultiSelectAppBarWidget(
+                        visible: true,
+                        ctr: currCtr(),
+                        child: AppBar(),
+                      )
+                    : null)
+                : _buildAppbar(enableMultiSelect),
+            fab: fab,
+            body: body,
+          ),
         );
       },
     );
