@@ -41,6 +41,7 @@ class BpmTrackData {
   final List<double> beatsSec;
   final double durationSec;
   final int analysisTimeMs;
+  final int sourceSampleRate;
 
   // User-tuned overrides (persisted in local cache per track)
   double tempoMultiplier;
@@ -57,6 +58,7 @@ class BpmTrackData {
     required this.beatsSec,
     required this.durationSec,
     required this.analysisTimeMs,
+    this.sourceSampleRate = 0,
     this.tempoMultiplier = 1.0,
     double? customBpm,
     double? customPhaseOffsetSec,
@@ -80,6 +82,7 @@ class BpmTrackData {
         : beatsSec.map((e) => (e * 1000).round() / 1000.0).toList(),
     'durationSec': durationSec,
     'analysisTimeMs': analysisTimeMs,
+    'sourceSampleRate': sourceSampleRate,
     'tempoMultiplier': tempoMultiplier,
     'customBpm': customBpm,
     'customPhaseOffsetSec': customPhaseOffsetSec,
@@ -103,6 +106,7 @@ class BpmTrackData {
       beatsSec: beats,
       durationSec: (map['durationSec'] as num?)?.toDouble() ?? 0.0,
       analysisTimeMs: (map['analysisTimeMs'] as num?)?.toInt() ?? 0,
+      sourceSampleRate: (map['sourceSampleRate'] as num?)?.toInt() ?? 0,
       tempoMultiplier: (map['tempoMultiplier'] as num?)?.toDouble() ?? 1.0,
       customBpm: (map['customBpm'] as num?)?.toDouble() ?? bpm,
       customPhaseOffsetSec:
@@ -366,6 +370,7 @@ class MetronomeController {
         beatsSec: beatsList,
         durationSec: (res['durationSec'] as num?)?.toDouble() ?? durSec,
         analysisTimeMs: (res['analysisTimeMs'] as num?)?.toInt() ?? 0,
+        sourceSampleRate: (res['sourceSampleRate'] as num?)?.toInt() ?? 0,
       );
 
       trackData.value = data;
@@ -439,6 +444,9 @@ class MetronomeController {
   }
 
   Future<void> _configureNativeTrack(BpmTrackData data) async {
+    final liveRate =
+        _playerCtr.videoPlayerController?.state.audioParams.sampleRate ?? 0;
+    final sampleRate = liveRate > 0 ? liveRate : data.sourceSampleRate;
     await _invokeQuiet('configureTrack', {
       'isSteady': data.isSteady,
       'bpm': data.customBpm,
@@ -449,6 +457,7 @@ class MetronomeController {
       'downbeatShift': data.downbeatShift,
       'volume': volume.value,
       'manualOffsetMs': manualOffsetMs.value,
+      'sourceSampleRate': sampleRate,
     });
   }
 

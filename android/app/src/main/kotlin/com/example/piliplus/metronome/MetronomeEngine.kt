@@ -24,26 +24,10 @@ import kotlin.math.sin
  * wired or Bluetooth A2DP latency affects original audio and metronome equally.
  */
 class MetronomeEngine {
-    private val sampleRate: Int =
+    private val nativeSampleRate: Int =
         AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC).coerceIn(44100, 48000)
 
     private val chunkFrames = 256
-    private val strongClick: FloatArray = synthesizeClick(
-        sampleRate = sampleRate,
-        baseHz = 1560.0,
-        harmonicHz = 3120.0,
-        durationMs = 30.0,
-        decaySec = 0.0065,
-        gain = 0.88f,
-    )
-    private val weakClick: FloatArray = synthesizeClick(
-        sampleRate = sampleRate,
-        baseHz = 960.0,
-        harmonicHz = 1920.0,
-        durationMs = 24.0,
-        decaySec = 0.0055,
-        gain = 0.64f,
-    )
 
     private val lock = Any()
 
@@ -68,6 +52,7 @@ class MetronomeEngine {
     private var downbeatShift: Int = 0
     private var volume: Float = 0.85f
     private var manualOffsetSec: Double = 0.0
+    private var sourceSampleRate: Int = nativeSampleRate
 
     @Volatile
     private var released = false
@@ -84,6 +69,7 @@ class MetronomeEngine {
         downbeatShift: Int,
         volume: Float,
         manualOffsetMs: Double,
+        sourceSampleRate: Int = 0,
     ) {
         synchronized(lock) {
             this.hasTrack = bpm > 0.0 || beatsSec.isNotEmpty()
@@ -101,6 +87,11 @@ class MetronomeEngine {
             this.downbeatShift = downbeatShift
             this.volume = volume.coerceIn(0f, 1.5f)
             this.manualOffsetSec = (manualOffsetMs / 1000.0).coerceIn(-0.35, 0.35)
+            this.sourceSampleRate = if (sourceSampleRate in 22050..96000) {
+                sourceSampleRate
+            } else {
+                nativeSampleRate
+            }
             this.resetCursorFlag = true
         }
         ensureWorkerStartedIfNeeded()
@@ -244,13 +235,12 @@ class MetronomeEngine {
         }
     }
 
-    private fun createAudioTrack(): Pair<AudioTrack, Int> {
+    private fun createAudioTrack(trackSampleRate: Int, useLowLatency: Boolean): Pair<AudioTrack, Int> {
         val minBufBytes = AudioTrack.getMinBufferSize(
-            sampleRate,
+            trackSampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(chunkFrames * 4)
-        // Use a small buffer (~2x minBuf or at least 4 chunks) for low latency without underruns
         val bufBytes = max(minBufBytes, chunkFrames * 2 * 4)
 
         val attrs = AudioAttributes.Builder()
@@ -258,7 +248,7 @@ class MetronomeEngine {
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
         val format = AudioFormat.Builder()
-            .setSampleRate(sampleRate)
+            .setSampleRate(trackSampleRate)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .build()
@@ -269,9 +259,12 @@ class MetronomeEngine {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(bufBytes)
 
-        // Intentionally keep standard PERFORMANCE_MODE_NONE so AudioTrack routes through
-        // the same AudioFlinger mixer/HAL latency path as libmpv's ao=opensles/audiotrack
-        // (PERFORMANCE_MODE_LOW_LATENCY FastMixer bypasses deep-buffer latency and fires ~60-100ms early).
+        // Match libmpv's AudioFlinger mixer path automatically:
+        // - Source rate == device native rate (e.g. 48kHz): mpv hits FastMixer -> use LOW_LATENCY
+        // - Source rate != device native rate (e.g. 44.1kHz): mpv hits NormalMixer -> use standard path
+        if (useLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
 
         val track = builder.build()
         val bufferFrames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -296,17 +289,17 @@ class MetronomeEngine {
 
         var track: AudioTrack? = null
         var bufferFrames = chunkFrames * 4
+        var activeSampleRate = -1
+        var activeLowLatency = false
+        var strongClick = FloatArray(0)
+        var weakClick = FloatArray(0)
         try {
-            val pair = createAudioTrack()
-            track = pair.first
-            bufferFrames = pair.second
-
             val mixBuf = FloatArray(chunkFrames)
             val pcmBuf = ShortArray(chunkFrames)
             val voices = Array(6) { ActiveVoice() }
 
             var framesWritten = 0L
-            var smoothedLatencySec = min(0.035, bufferFrames.toDouble() / sampleRate.toDouble())
+            var smoothedLatencySec = 0.030
             var lastTriggeredKey = Long.MIN_VALUE
             var prevChunkEndMediaSec = Double.NaN
             var trackActive = false
@@ -330,6 +323,7 @@ class MetronomeEngine {
                 val snapDownbeatShift: Int
                 val snapVolume: Float
                 val snapManualOffsetSec: Double
+                val snapSourceRate: Int
 
                 synchronized(lock) {
                     snapEnabled = enabled
@@ -350,14 +344,15 @@ class MetronomeEngine {
                     snapDownbeatShift = downbeatShift
                     snapVolume = volume
                     snapManualOffsetSec = manualOffsetSec
+                    snapSourceRate = sourceSampleRate
                 }
 
                 val shouldRun = snapEnabled && snapPlaying && snapHasTrack && snapHasAnchor
                 if (!shouldRun) {
                     if (trackActive) {
                         try {
-                            track.stop()
-                            track.flush()
+                            track?.stop()
+                            track?.flush()
                         } catch (_: IllegalStateException) {
                         }
                         for (v in voices) v.waveform = null
@@ -374,9 +369,51 @@ class MetronomeEngine {
                     continue
                 }
 
+                // Recreate AudioTrack whenever source sample rate / mixer path changes
+                val wantLowLatency = (snapSourceRate == nativeSampleRate)
+                val wantSampleRate = snapSourceRate.coerceIn(22050, 96000)
+                if (track == null || activeSampleRate != wantSampleRate || activeLowLatency != wantLowLatency) {
+                    try {
+                        track?.stop()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        track?.release()
+                    } catch (_: Throwable) {
+                    }
+                    val pair = createAudioTrack(wantSampleRate, wantLowLatency)
+                    track = pair.first
+                    bufferFrames = pair.second
+                    activeSampleRate = wantSampleRate
+                    activeLowLatency = wantLowLatency
+                    strongClick = synthesizeClick(
+                        sampleRate = activeSampleRate,
+                        baseHz = 1560.0,
+                        harmonicHz = 3120.0,
+                        durationMs = 30.0,
+                        decaySec = 0.0065,
+                        gain = 0.88f,
+                    )
+                    weakClick = synthesizeClick(
+                        sampleRate = activeSampleRate,
+                        baseHz = 960.0,
+                        harmonicHz = 1920.0,
+                        durationMs = 24.0,
+                        decaySec = 0.0055,
+                        gain = 0.64f,
+                    )
+                    for (v in voices) v.waveform = null
+                    smoothedLatencySec = min(0.035, bufferFrames.toDouble() / activeSampleRate.toDouble())
+                    framesWritten = 0L
+                    lastTriggeredKey = Long.MIN_VALUE
+                    prevChunkEndMediaSec = Double.NaN
+                    trackActive = false
+                }
+
+                val activeTrack = track!!
                 if (!trackActive) {
                     try {
-                        track.play()
+                        activeTrack.play()
                         trackActive = true
                         framesWritten = 0L
                         lastTriggeredKey = Long.MIN_VALUE
@@ -397,20 +434,20 @@ class MetronomeEngine {
                 // Measure ONLY local AudioTrack ring-buffer latency before AudioFlinger
                 // (via playbackHeadPosition, excluding downstream Bluetooth A2DP sink delay
                 // which affects libmpv and AudioTrack equally after AudioFlinger mixing).
-                val headPos = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                val headPos = activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
                 val queuedFrames = if (framesWritten > headPos) {
                     (framesWritten - headPos).coerceIn(0L, bufferFrames.toLong())
                 } else {
                     min(framesWritten, bufferFrames.toLong())
                 }
-                val rawLatencySec = (queuedFrames.toDouble() / sampleRate.toDouble())
+                val rawLatencySec = (queuedFrames.toDouble() / activeSampleRate.toDouble())
                     .coerceIn(0.004, 0.080)
                 smoothedLatencySec += (rawLatencySec - smoothedLatencySec) * 0.15
 
                 // Current media playback time + lookahead for AudioTrack's own output buffer + user offset
                 val estMediaSec = snapAnchorMediaSec + (nowNs - snapAnchorMonoNs) * 1e-9 * snapSpeed
                 val chunkStartMediaSec = estMediaSec + (smoothedLatencySec + snapManualOffsetSec) * snapSpeed
-                val chunkDurMediaSec = (chunkFrames.toDouble() / sampleRate.toDouble()) * snapSpeed
+                val chunkDurMediaSec = (chunkFrames.toDouble() / activeSampleRate.toDouble()) * snapSpeed
                 val chunkEndMediaSec = chunkStartMediaSec + chunkDurMediaSec
 
                 // Scan from previous chunk end if slightly behind to guarantee zero missed beats
@@ -434,7 +471,7 @@ class MetronomeEngine {
                             val beatSec = snapPhaseOffsetSec + k * period
                             if (beatSec >= chunkEndMediaSec) break
                             if (beatSec >= scanStartSec && k > lastTriggeredKey) {
-                                val offsetSamples = (((beatSec - chunkStartMediaSec) / snapSpeed) * sampleRate)
+                                val offsetSamples = (((beatSec - chunkStartMediaSec) / snapSpeed) * activeSampleRate)
                                     .roundToInt()
                                     .coerceIn(0, chunkFrames - 1)
                                 val isStrong = snapTimeSig > 0 &&
@@ -453,7 +490,7 @@ class MetronomeEngine {
                         if (beatSec >= chunkEndMediaSec) break
                         val key = idx.toLong()
                         if (key > lastTriggeredKey) {
-                            val offsetSamples = (((beatSec - chunkStartMediaSec) / snapSpeed) * sampleRate)
+                            val offsetSamples = (((beatSec - chunkStartMediaSec) / snapSpeed) * activeSampleRate)
                                 .roundToInt()
                                 .coerceIn(0, chunkFrames - 1)
                             val isStrong = snapTimeSig > 0 &&
@@ -489,7 +526,7 @@ class MetronomeEngine {
                     pcmBuf[i] = (s * 32767f).toInt().toShort()
                 }
 
-                val written = track.write(pcmBuf, 0, chunkFrames)
+                val written = activeTrack.write(pcmBuf, 0, chunkFrames)
                 if (written > 0) {
                     framesWritten += written
                 } else {

@@ -309,7 +309,7 @@ class MetronomePanel extends StatelessWidget {
             Text(
               speed != 1.0
                   ? '倍速 ${speed}x → ${(data.effectiveBpm * speed).toStringAsFixed(1)} BPM · 相位 ${(data.customPhaseOffsetSec * 1000).round()}ms · 重拍 #${data.downbeatShift + 1}'
-                  : '相位 ${(data.customPhaseOffsetSec * 1000).round()}ms · 重拍 #${data.downbeatShift + 1} · 置信度 ${(data.confidence * 100).round()}% · ${data.analysisTimeMs}ms',
+                  : '相位 ${(data.customPhaseOffsetSec * 1000).round()}ms · 重拍 #${data.downbeatShift + 1} · ${(data.sourceSampleRate > 0 ? '${(data.sourceSampleRate / 1000).toStringAsFixed(1)}kHz · ' : '')}置信度 ${(data.confidence * 100).round()}%',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: cs.onSurfaceVariant,
               ),

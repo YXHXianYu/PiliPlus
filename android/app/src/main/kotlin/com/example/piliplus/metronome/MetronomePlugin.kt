@@ -113,6 +113,7 @@ class MetronomePlugin(
                     "beatsSec" to analysis.beatsSec,
                     "durationSec" to analysis.durationSec,
                     "analysisTimeMs" to elapsedMs,
+                    "sourceSampleRate" to summary.sourceSampleRate,
                 )
                 mainHandler.post { result.success(payload) }
             } catch (e: AudioDecoder.AnalysisException) {
@@ -140,6 +141,7 @@ class MetronomePlugin(
         val downbeatShift = (call.argument<Number>("downbeatShift") ?: 0).toInt()
         val volume = (call.argument<Number>("volume") ?: 0.85).toFloat()
         val manualOffsetMs = (call.argument<Number>("manualOffsetMs") ?: 0.0).toDouble()
+        val sourceSampleRate = (call.argument<Number>("sourceSampleRate") ?: 0).toInt()
 
         engine.configureTrack(
             isSteady = isSteady,
@@ -151,6 +153,7 @@ class MetronomePlugin(
             downbeatShift = downbeatShift,
             volume = volume,
             manualOffsetMs = manualOffsetMs,
+            sourceSampleRate = sourceSampleRate,
         )
         result.success(null)
     }
