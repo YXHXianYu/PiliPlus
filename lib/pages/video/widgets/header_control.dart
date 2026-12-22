@@ -34,6 +34,8 @@ import 'package:PiliPlus/pages/video/widgets/header_layout.dart';
 import 'package:PiliPlus/pages/video/widgets/header_mixin.dart';
 import 'package:PiliPlus/pages/video/widgets/time_battery_mixin.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
+import 'package:PiliPlus/plugin/pl_player/metronome/metronome_controller.dart';
+import 'package:PiliPlus/plugin/pl_player/metronome/metronome_panel.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/services/shutdown_timer_service.dart'
@@ -374,6 +376,25 @@ class HeaderControlState extends State<HeaderControl>
                   descPosType: .subtitle,
                   descStyle: subTitleStyle,
                 ),
+                if (Platform.isAndroid && !plPlayerController.isLive)
+                  Obx(() {
+                    final m = plPlayerController.metronome;
+                    final mode = m.mode.value;
+                    final data = m.trackData.value;
+                    final sub = data != null
+                        ? '${mode.label} · ${data.effectiveBpm.toStringAsFixed(1)} BPM'
+                        : mode.label;
+                    return ListTile(
+                      dense: true,
+                      onTap: () {
+                        Get.back();
+                        showMetronomeSheet();
+                      },
+                      leading: const Icon(MdiIcons.metronome, size: 20),
+                      title: const Text('节拍器 (BPM 练习)', style: titleStyle),
+                      subtitle: Text(sub, style: subTitleStyle),
+                    );
+                  }),
                 if (PlatformUtils.isMobile)
                   if (plPlayerController.videoPlayerController
                       case final player?)
@@ -1758,6 +1779,47 @@ class HeaderControlState extends State<HeaderControl>
               ),
             ),
           ),
+        if (Platform.isAndroid && !plPlayerController.isLive)
+          SizedBox(
+            width: btnWidth,
+            height: btnHeight,
+            child: Obx(() {
+              final m = plPlayerController.metronome;
+              final mode = m.mode.value;
+              final status = m.status.value;
+              final Widget icon;
+              if (status == MetronomeStatus.analyzing) {
+                icon = const SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                );
+              } else {
+                final Color color = switch (mode) {
+                  MetronomeMode.off => Colors.white,
+                  MetronomeMode.mixed => Colors.lightBlueAccent,
+                  MetronomeMode.metronomeOnly => Colors.amberAccent,
+                };
+                icon = Icon(
+                  mode == MetronomeMode.off
+                      ? MdiIcons.metronome
+                      : MdiIcons.metronomeTick,
+                  size: 19,
+                  color: color,
+                );
+              }
+              return IconButton(
+                tooltip: '节拍器：${mode.label}（单击切换 / 长按设置）',
+                style: btnStyle,
+                onPressed: m.cycleMode,
+                onLongPress: showMetronomeSheet,
+                icon: icon,
+              );
+            }),
+          ),
         SizedBox(
           width: btnWidth,
           height: btnHeight,
@@ -1873,6 +1935,14 @@ class HeaderControlState extends State<HeaderControl>
           ),
         ),
       ],
+    );
+  }
+
+  void showMetronomeSheet() {
+    showBottomSheet_(
+      (context, setState) => MetronomePanel(
+        plPlayerController: plPlayerController,
+      ),
     );
   }
 

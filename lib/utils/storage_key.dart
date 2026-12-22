@@ -259,7 +259,10 @@ abstract final class SettingBoxKey {
       liveCdnUrl = 'liveCdnUrl',
       saveReply = 'saveReply',
       appFont = 'appFont',
-      foldDepth = 'foldDepth';
+      foldDepth = 'foldDepth',
+      metronomeVolume = 'metronomeVolume',
+      metronomeTimeSig = 'metronomeTimeSig',
+      metronomeOffsetMs = 'metronomeOffsetMs';
 }
 
 abstract final class LocalCacheKey {
@@ -267,7 +270,8 @@ abstract final class LocalCacheKey {
       blackMids = 'blackMids',
       danmakuFilterRules = 'danmakuFilterRules',
       mixinKey = 'mixinKey',
-      timeStamp = 'timeStamp';
+      timeStamp = 'timeStamp',
+      metronomeBpmCache = 'metronomeBpmCache';
 }
 
 abstract final class VideoBoxKey {

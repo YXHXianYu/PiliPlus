@@ -18,6 +18,7 @@ import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_shot/data.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
+import 'package:PiliPlus/plugin/pl_player/metronome/metronome_controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/double_tap_type.dart';
@@ -181,6 +182,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 听视频
   late final RxBool onlyPlayAudio = false.obs;
+
+  /// Android BPM 分析与同步节拍器
+  late final MetronomeController metronome = MetronomeController(this);
 
   /// 镜像
   late final RxBool flipX = false.obs;
@@ -747,6 +751,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _seasonId = seasonId;
       _pgcType = pgcType;
 
+      metronome.onTrackChanged();
+
       if (showSeekPreview) {
         _clearPreview();
       }
@@ -1058,6 +1064,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           element(playing ? .playing : .paused);
         }
 
+        metronome.syncPlayback(forceSnap: true);
+
         final seconds = videoPlayerController!.state.position.inSeconds;
         if (seconds != 0) {
           makeHeartBeat(seconds, type: .status);
@@ -1073,6 +1081,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           for (final element in _statusListeners) {
             element(.completed);
           }
+
+          metronome.syncPlayback(forceSnap: true);
 
           makeHeartBeat(-1, type: .completed);
         }
@@ -1095,6 +1105,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         for (final element in _positionListeners) {
           element(position);
         }
+
+        metronome.syncPlayback(positionOverride: position);
       }),
       stream.duration.listen((Duration duration) {
         updateDuration(duration);
@@ -1105,6 +1117,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }),
       stream.buffering.listen((bool buffering) {
         isBuffering.value = buffering;
+        metronome.syncPlayback(forceSnap: true);
         if (!playerStatus.isCompleted) {
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1192,6 +1205,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     danmakuController?.clear();
     try {
       await _videoPlayerController?.seek(position);
+      metronome.syncPlayback(forceSnap: true, positionOverride: position);
       _updateIOSPip(position);
     } catch (e) {
       if (kDebugMode) debugPrint('seek failed: $e');
@@ -1206,6 +1220,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     await _videoPlayerController?.setRate(speed);
     if (!isLive) _playbackSpeed.value = speed;
+    metronome.syncPlayback(forceSnap: true);
     _updatePlaybackState();
     if (danmakuController != null) {
       try {
@@ -1693,6 +1708,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _removeListeners();
     _positionListeners.clear();
     _statusListeners.clear();
+    metronome.dispose();
     _stopWakeLockTimer();
     WakelockPlus.disable();
     if (kDebugMode) {
