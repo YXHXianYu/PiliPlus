@@ -411,8 +411,12 @@ class MetronomeEngine {
                 val chunkDurMediaSec = (chunkFrames.toDouble() / nativeSampleRate.toDouble()) * snapSpeed
                 val chunkEndMediaSec = chunkStartMediaSec + chunkDurMediaSec
 
-                // Scan from previous chunk end if slightly behind to guarantee zero missed beats
-                val scanStartSec = if (!prevChunkEndMediaSec.isNaN() &&
+                // Scan from previous chunk end if slightly behind to guarantee zero missed beats.
+                // Right after a seek / AB-loop wrap (snapReset), also include a small window
+                // around estMediaSec so Beat 1 at the exact loop start A is never swallowed!
+                val scanStartSec = if (snapReset) {
+                    min(chunkStartMediaSec, max(0.0, estMediaSec - 0.015 * snapSpeed))
+                } else if (!prevChunkEndMediaSec.isNaN() &&
                     prevChunkEndMediaSec < chunkStartMediaSec &&
                     (chunkStartMediaSec - prevChunkEndMediaSec) < 0.080
                 ) {

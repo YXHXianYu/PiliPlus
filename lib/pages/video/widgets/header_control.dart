@@ -1779,7 +1779,49 @@ class HeaderControlState extends State<HeaderControl>
               ),
             ),
           ),
-        if (Platform.isAndroid && !plPlayerController.isLive)
+        if (Platform.isAndroid && !plPlayerController.isLive) ...[
+          Obx(() {
+            final m = plPlayerController.metronome;
+            if (!m.loopEnabled.value) return const SizedBox.shrink();
+            final s = m.loopStartBar.value;
+            final e = m.loopEndBar.value;
+            if (s == null || e == null) return const SizedBox.shrink();
+            return GestureDetector(
+              onTap: showMetronomeSheet,
+              onLongPress: () => m.clearLoop(showToast: true),
+              child: Container(
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.amberAccent.withValues(alpha: 0.25),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: Colors.amberAccent.withValues(alpha: 0.8),
+                    width: 1,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.repeat_rounded,
+                      size: 13,
+                      color: Colors.amberAccent,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      s == e ? '$s' : '$s-$e',
+                      style: const TextStyle(
+                        color: Colors.amberAccent,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
           SizedBox(
             width: btnWidth,
             height: btnHeight,
@@ -1820,6 +1862,7 @@ class HeaderControlState extends State<HeaderControl>
               );
             }),
           ),
+        ],
         SizedBox(
           width: btnWidth,
           height: btnHeight,

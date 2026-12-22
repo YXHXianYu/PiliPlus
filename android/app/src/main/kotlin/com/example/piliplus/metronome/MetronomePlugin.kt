@@ -111,6 +111,7 @@ class MetronomePlugin(
                     "isSteady" to analysis.isSteady,
                     "confidence" to analysis.confidence,
                     "downbeatIndex" to analysis.downbeatIndex,
+                    "firstActiveBeatIndex" to analysis.firstActiveBeatIndex,
                     "beatsSec" to analysis.beatsSec,
                     "durationSec" to analysis.durationSec,
                     "analysisTimeMs" to elapsedMs,

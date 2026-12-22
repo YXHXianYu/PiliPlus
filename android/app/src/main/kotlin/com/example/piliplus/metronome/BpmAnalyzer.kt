@@ -274,6 +274,7 @@ data class BpmAnalysisResult(
     val isSteady: Boolean,
     val confidence: Double,
     val downbeatIndex: Int,
+    val firstActiveBeatIndex: Int,
     val beatsSec: DoubleArray,
     val durationSec: Double,
 )
@@ -443,8 +444,8 @@ object BpmAnalyzer {
             confidence = (0.5 * acConfidence + 0.5 * (steadyFit?.inlierRatio ?: 0.3)).coerceIn(0.0, 1.0)
         }
 
-        // 8. Estimate Beat 1 (downbeat residue mod 4) via harmonic spectral novelty + first-active-beat + bass onset
-        val downbeatIndex = estimateDownbeatResidue(
+        // 8. Estimate Beat 1 (downbeat residue mod 4) & first active musical beat
+        val (downbeatIndex, firstActiveBeatIndex) = estimateDownbeatResidue(
             beatsSec = finalBeatsSec,
             odf = odf,
             lowOdf = lowOdf,
@@ -464,6 +465,7 @@ object BpmAnalyzer {
             isSteady = isSteady,
             confidence = confidence,
             downbeatIndex = downbeatIndex,
+            firstActiveBeatIndex = firstActiveBeatIndex,
             beatsSec = finalBeatsSec,
             durationSec = durationSec,
         )
@@ -1039,8 +1041,8 @@ object BpmAnalyzer {
         frameRate: Double,
         firstPtsSec: Double,
         frameCenterOffsetSec: Double,
-    ): Int {
-        if (beatsSec.size < 8) return 0
+    ): Pair<Int, Int> {
+        if (beatsSec.size < 8) return Pair(0, 0)
 
         val numBeats = beatsSec.size - 1
         // 1. Beat-averaged harmonic spectrum (30..2500 Hz) & beat-to-beat L1 spectral novelty
@@ -1106,11 +1108,13 @@ object BpmAnalyzer {
 
         // 3. First active musical beat (songs almost always start their first bar on Beat 1!)
         val nonZeroRms = beatRms.filter { it > 1e-4 }.sorted()
+        var firstActiveBeatIdx = 0
         var firstActiveMod = -1
         if (nonZeroRms.isNotEmpty()) {
             val medRms = nonZeroRms[nonZeroRms.size / 2]
             for (i in beatRms.indices) {
                 if (beatRms[i] > medRms * 0.22) {
+                    firstActiveBeatIdx = i
                     firstActiveMod = i % 4
                     break
                 }
@@ -1130,6 +1134,6 @@ object BpmAnalyzer {
         for (r in 1..3) {
             if (combined[r] > combined[best]) best = r
         }
-        return best
+        return Pair(best, firstActiveBeatIdx)
     }
 }

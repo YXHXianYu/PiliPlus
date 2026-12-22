@@ -4,7 +4,7 @@ import 'package:get/get.dart';
 import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// Bottom-sheet control panel for BPM analysis and practice metronome settings.
+/// Bottom-sheet control panel for BPM analysis, practice metronome, and bar-quantized AB loop.
 class MetronomePanel extends StatelessWidget {
   const MetronomePanel({
     super.key,
@@ -40,7 +40,7 @@ class MetronomePanel extends StatelessWidget {
                   Icon(MdiIcons.metronome, size: 20, color: cs.primary),
                   const SizedBox(width: 8),
                   Text(
-                    '节拍器 (BPM 练习)',
+                    '节拍器与小节循环',
                     style: theme.textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.w600,
                     ),
@@ -110,8 +110,12 @@ class MetronomePanel extends StatelessWidget {
                 ),
               ],
 
-              // Calibration Controls when analyzed
+              // Bar Loop Section (when BPM & bar grid are ready)
               if (status == MetronomeStatus.ready && data != null) ...[
+                const SizedBox(height: 14),
+                _buildBarLoopSection(context),
+                const SizedBox(height: 14),
+                const Divider(height: 1),
                 const SizedBox(height: 12),
                 _buildTempoCalibration(context, data),
                 const SizedBox(height: 10),
@@ -199,6 +203,198 @@ class MetronomePanel extends StatelessWidget {
     );
   }
 
+  Widget _buildBarLoopSection(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final curBar = ctr.currentBar.value;
+    final active = ctr.loopEnabled.value;
+    final sBar = ctr.loopStartBar.value;
+    final eBar = ctr.loopEndBar.value;
+    final pendingA = ctr.pendingLoopABar.value;
+    final leadIn = ctr.loopLeadIn.value;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: active
+            ? cs.primaryContainer.withValues(alpha: 0.32)
+            : cs.surfaceContainerHighest.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: active
+            ? Border.all(color: cs.primary.withValues(alpha: 0.55), width: 1)
+            : null,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.repeat_rounded, size: 18, color: cs.primary),
+              const SizedBox(width: 6),
+              Text(
+                '小节循环',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: cs.secondaryContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '当前 Bar $curBar',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: cs.onSecondaryContainer,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              TextButton(
+                onPressed: ctr.setCurrentBarAsBarOne,
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+                child: const Text('设为第1小节', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+
+          // Quick loop presets: current 1/2/4/8 bars + previous 2/4 bars
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final cnt in const [1, 2, 4, 8])
+                ActionChip(
+                  label: Text('当前 $cnt 小节'),
+                  onPressed: () => ctr.quickLoopBars(cnt, previous: false),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ActionChip(
+                label: const Text('前 2 小节'),
+                onPressed: () => ctr.quickLoopBars(2, previous: true),
+                visualDensity: VisualDensity.compact,
+              ),
+              ActionChip(
+                label: const Text('前 4 小节'),
+                onPressed: () => ctr.quickLoopBars(4, previous: true),
+                visualDensity: VisualDensity.compact,
+              ),
+              ActionChip(
+                label: Text(pendingA != null ? 'A: Bar $pendingA' : '设 A 点'),
+                onPressed: ctr.markLoopA,
+                visualDensity: VisualDensity.compact,
+              ),
+              ActionChip(
+                label: const Text('设 B 点'),
+                onPressed: ctr.markLoopB,
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ),
+
+          // Active loop adjustment bar
+          if (active && sBar != null && eBar != null) ...[
+            const SizedBox(height: 10),
+            const Divider(height: 1),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                IconButton.filledTonal(
+                  tooltip: '整段前移 1 小节',
+                  onPressed: () => ctr.shiftLoopBars(-1),
+                  icon: const Icon(Icons.chevron_left, size: 18),
+                  visualDensity: VisualDensity.compact,
+                ),
+                Expanded(
+                  child: Text(
+                    'Bar $sBar ~ $eBar（${eBar - sBar + 1} 小节）',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
+                      color: cs.primary,
+                    ),
+                  ),
+                ),
+                IconButton.filledTonal(
+                  tooltip: '整段后移 1 小节',
+                  onPressed: () => ctr.shiftLoopBars(1),
+                  icon: const Icon(Icons.chevron_right, size: 18),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Text('起点', style: theme.textTheme.labelSmall),
+                IconButton(
+                  tooltip: '起点提前 1 小节',
+                  onPressed: () => ctr.adjustLoopStart(-1),
+                  icon: const Icon(Icons.remove_circle_outline, size: 18),
+                  visualDensity: VisualDensity.compact,
+                ),
+                IconButton(
+                  tooltip: '起点延后 1 小节',
+                  onPressed: () => ctr.adjustLoopStart(1),
+                  icon: const Icon(Icons.add_circle_outline, size: 18),
+                  visualDensity: VisualDensity.compact,
+                ),
+                const Spacer(),
+                Text('终点', style: theme.textTheme.labelSmall),
+                IconButton(
+                  tooltip: '终点提前 1 小节',
+                  onPressed: () => ctr.adjustLoopEnd(-1),
+                  icon: const Icon(Icons.remove_circle_outline, size: 18),
+                  visualDensity: VisualDensity.compact,
+                ),
+                IconButton(
+                  tooltip: '终点延后 1 小节',
+                  onPressed: () => ctr.adjustLoopEnd(1),
+                  icon: const Icon(Icons.add_circle_outline, size: 18),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                FilterChip(
+                  label: const Text('预备 1 小节'),
+                  selected: leadIn,
+                  onSelected: ctr.toggleLoopLeadIn,
+                  visualDensity: VisualDensity.compact,
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: ctr.jumpToLoopStart,
+                  icon: const Icon(Icons.replay, size: 16),
+                  label: const Text('回起点'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () => ctr.clearLoop(showToast: true),
+                  icon: const Icon(Icons.close, size: 16),
+                  label: const Text('关闭'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: cs.error,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildStatusCard(
     BuildContext context,
     MetronomeStatus status,
@@ -220,7 +416,7 @@ class MetronomePanel extends StatelessWidget {
           children: [
             Expanded(
               child: Text(
-                '按需分析当前音轨 BPM 并对齐拍点，支持倍速同步与纯节拍练习',
+                '按需分析当前音轨 BPM 并识别小节网格，支持倍速同步、纯节拍与小节循环练习',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
                 ),

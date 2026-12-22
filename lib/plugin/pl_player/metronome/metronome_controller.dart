@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert' show jsonDecode, jsonEncode;
 import 'dart:io' show Platform;
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 
 import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/constants.dart';
@@ -38,6 +38,7 @@ class BpmTrackData {
   final bool isSteady;
   final double confidence;
   final int downbeatIndex;
+  final int firstActiveBeatIndex;
   final List<double> beatsSec;
   final double durationSec;
   final int analysisTimeMs;
@@ -48,6 +49,7 @@ class BpmTrackData {
   double customBpm;
   double customPhaseOffsetSec;
   int downbeatShift;
+  int barOriginOffset; // shifts Bar 1 numbering by whole bars
 
   BpmTrackData({
     required this.bpm,
@@ -55,6 +57,7 @@ class BpmTrackData {
     required this.isSteady,
     required this.confidence,
     required this.downbeatIndex,
+    this.firstActiveBeatIndex = 0,
     required this.beatsSec,
     required this.durationSec,
     required this.analysisTimeMs,
@@ -63,6 +66,7 @@ class BpmTrackData {
     double? customBpm,
     double? customPhaseOffsetSec,
     int? downbeatShift,
+    this.barOriginOffset = 0,
   }) : customBpm = customBpm ?? bpm,
        customPhaseOffsetSec = customPhaseOffsetSec ?? phaseOffsetSec,
        downbeatShift = downbeatShift ?? downbeatIndex;
@@ -75,8 +79,7 @@ class BpmTrackData {
     'isSteady': isSteady,
     'confidence': confidence,
     'downbeatIndex': downbeatIndex,
-    // In steady mode we only need bpm & phaseOffsetSec (tiny cache entry).
-    // In variable mode store rounded beats (millisecond precision).
+    'firstActiveBeatIndex': firstActiveBeatIndex,
     'beatsSec': isSteady
         ? const <double>[]
         : beatsSec.map((e) => (e * 1000).round() / 1000.0).toList(),
@@ -87,6 +90,7 @@ class BpmTrackData {
     'customBpm': customBpm,
     'customPhaseOffsetSec': customPhaseOffsetSec,
     'downbeatShift': downbeatShift,
+    'barOriginOffset': barOriginOffset,
   };
 
   factory BpmTrackData.fromJson(Map<String, dynamic> map) {
@@ -103,6 +107,7 @@ class BpmTrackData {
       isSteady: map['isSteady'] as bool? ?? true,
       confidence: (map['confidence'] as num?)?.toDouble() ?? 0.5,
       downbeatIndex: downbeat,
+      firstActiveBeatIndex: (map['firstActiveBeatIndex'] as num?)?.toInt() ?? 0,
       beatsSec: beats,
       durationSec: (map['durationSec'] as num?)?.toDouble() ?? 0.0,
       analysisTimeMs: (map['analysisTimeMs'] as num?)?.toInt() ?? 0,
@@ -112,12 +117,13 @@ class BpmTrackData {
       customPhaseOffsetSec:
           (map['customPhaseOffsetSec'] as num?)?.toDouble() ?? phase,
       downbeatShift: (map['downbeatShift'] as num?)?.toInt() ?? downbeat,
+      barOriginOffset: (map['barOriginOffset'] as num?)?.toInt() ?? 0,
     );
   }
 }
 
-/// Manages Android-native BPM analysis, local Hive caching, and sample-accurate
-/// AudioTrack metronome playback synchronized to [PlPlayerController].
+/// Manages Android-native BPM analysis, local Hive caching, bar-grid calculation,
+/// libmpv sample-accurate AB bar-looping, and AudioTrack metronome playback.
 class MetronomeController {
   static const _channel = MethodChannel('com.example.piliplus/metronome');
   static const double maxDurationSec = 1200.0; // 20 minutes hard limit
@@ -155,6 +161,16 @@ class MetronomeController {
   final RxnString warningMessage = RxnString();
   final Rxn<BpmTrackData> trackData = Rxn<BpmTrackData>();
 
+  // Bar-loop state
+  final RxInt currentBar = 1.obs;
+  final RxBool loopEnabled = false.obs;
+  final RxnInt loopStartBar = RxnInt();
+  final RxnInt loopEndBar = RxnInt();
+  final RxBool loopLeadIn = false.obs;
+  final RxnDouble loopStartSec = RxnDouble();
+  final RxnDouble loopEndSec = RxnDouble();
+  final RxnInt pendingLoopABar = RxnInt();
+
   late final RxInt timeSignature =
       (GStorage.setting.get(SettingBoxKey.metronomeTimeSig, defaultValue: 4)
               as int)
@@ -180,7 +196,10 @@ class MetronomeController {
   int _analysisSeq = 0;
   bool _mutedByMetronome = false;
   int _lastPositionSyncWallMs = 0;
+  int _lastSyncedPosMs = -1;
   MetronomeMode? _pendingModeAfterAnalysis;
+
+  int get beatsPerBar => timeSignature.value > 0 ? timeSignature.value : 4;
 
   String? _computeTrackKey() {
     if (_playerCtr.isLive) return null;
@@ -201,13 +220,16 @@ class MetronomeController {
     if (!isSupported) return;
     _analysisSeq++;
     _pendingModeAfterAnalysis = null;
+    _lastSyncedPosMs = -1;
     _invokeQuiet('cancelAnalyze');
     _invokeQuiet('clearTrack');
     _restoreMuteIfNeeded();
+    clearLoop(showToast: false);
 
     mode.value = MetronomeMode.off;
     errorMessage.value = null;
     warningMessage.value = null;
+    currentBar.value = 1;
 
     final key = _computeTrackKey();
     _currentTrackKey = key;
@@ -251,7 +273,6 @@ class MetronomeController {
       return;
     }
 
-    // Validate before activating or analyzing
     final guardErr = _validateCurrentSource();
     if (guardErr != null) {
       errorMessage.value = guardErr;
@@ -262,7 +283,6 @@ class MetronomeController {
       return;
     }
 
-    // If track is already analyzed & ready, switch immediately
     final data = trackData.value;
     if (status.value == MetronomeStatus.ready && data != null) {
       mode.value = newMode;
@@ -276,7 +296,6 @@ class MetronomeController {
       return;
     }
 
-    // Otherwise run on-demand analysis, then activate [newMode] automatically
     _pendingModeAfterAnalysis = newMode;
     mode.value = newMode;
     if (showToast) {
@@ -328,6 +347,7 @@ class MetronomeController {
         status.value = MetronomeStatus.ready;
         errorMessage.value = null;
         _updateConfidenceWarning(cached);
+        _updateCurrentBarFromPosition();
         final targetMode = _pendingModeAfterAnalysis ?? mode.value;
         _pendingModeAfterAnalysis = null;
         if (targetMode != MetronomeMode.off) {
@@ -368,7 +388,6 @@ class MetronomeController {
         'isFileSource': isFile,
       });
 
-      // Ignore stale result if track changed or cancelled while analyzing
       if (seq != _analysisSeq || key != _currentTrackKey) return;
       if (res == null) {
         throw PlatformException(code: 'NULL_RESULT', message: '分析返回空结果');
@@ -385,6 +404,8 @@ class MetronomeController {
         isSteady: res['isSteady'] as bool? ?? true,
         confidence: (res['confidence'] as num?)?.toDouble() ?? 0.5,
         downbeatIndex: (res['downbeatIndex'] as num?)?.toInt() ?? 0,
+        firstActiveBeatIndex:
+            (res['firstActiveBeatIndex'] as num?)?.toInt() ?? 0,
         beatsSec: beatsList,
         durationSec: (res['durationSec'] as num?)?.toDouble() ?? durSec,
         analysisTimeMs: (res['analysisTimeMs'] as num?)?.toInt() ?? 0,
@@ -395,6 +416,7 @@ class MetronomeController {
       status.value = MetronomeStatus.ready;
       errorMessage.value = null;
       _updateConfidenceWarning(data);
+      _updateCurrentBarFromPosition();
 
       if (key != null) {
         _saveToCache(key, data);
@@ -453,7 +475,10 @@ class MetronomeController {
     }
   }
 
-  Future<void> _applyActiveMode(MetronomeMode activeMode, BpmTrackData data) async {
+  Future<void> _applyActiveMode(
+    MetronomeMode activeMode,
+    BpmTrackData data,
+  ) async {
     assert(activeMode != MetronomeMode.off);
     await _configureNativeTrack(data);
     _setOriginalAudioMuted(activeMode == MetronomeMode.metronomeOnly);
@@ -494,27 +519,46 @@ class MetronomeController {
     }
   }
 
-  /// Syncs playback state & timestamp to the native AudioTrack PLL clock.
+  /// Syncs playback state & timestamp to the native AudioTrack PLL clock
+  /// and keeps the live [currentBar] display updated.
   Future<void> syncPlayback({
     bool forceSnap = false,
     Duration? positionOverride,
   }) async {
     if (!isSupported) return;
-    if (mode.value == MetronomeMode.off || status.value != MetronomeStatus.ready) {
-      return;
-    }
-    final nowWallMs = DateTime.now().millisecondsSinceEpoch;
-    if (!forceSnap && (nowWallMs - _lastPositionSyncWallMs) < 40) {
-      return;
-    }
-    _lastPositionSyncWallMs = nowWallMs;
-
     final player = _playerCtr.videoPlayerController;
     if (player == null) return;
 
     final posMs =
         positionOverride?.inMilliseconds ??
         player.state.position.inMilliseconds;
+
+    final data = trackData.value;
+    if (data != null && status.value == MetronomeStatus.ready) {
+      final b = barNumberAt(data, posMs / 1000.0);
+      if (currentBar.value != b) {
+        currentBar.value = b;
+      }
+    }
+
+    if (mode.value == MetronomeMode.off ||
+        status.value != MetronomeStatus.ready) {
+      _lastSyncedPosMs = posMs;
+      return;
+    }
+
+    // Detect sudden backward jump (e.g. mpv native AB-loop wrap B -> A)
+    // and force immediate snap bypassing the 40ms throttle!
+    final wrappedBack = _lastSyncedPosMs >= 0 && posMs < _lastSyncedPosMs - 40;
+    final snap = forceSnap || wrappedBack;
+
+    final nowWallMs = DateTime.now().millisecondsSinceEpoch;
+    if (!snap && (nowWallMs - _lastPositionSyncWallMs) < 40) {
+      return;
+    }
+    _lastPositionSyncWallMs = nowWallMs;
+    _lastSyncedPosMs = posMs;
+
     final playing =
         player.state.playing &&
         !_playerCtr.isBuffering.value &&
@@ -525,8 +569,345 @@ class MetronomeController {
       'positionMs': posMs,
       'speed': speed,
       'isPlaying': playing,
-      'forceSnap': forceSnap,
+      'forceSnap': snap,
     });
+  }
+
+  // --- Bar Grid Math & Native mpv AB Bar-Loop ---
+
+  List<double> _scaledVariableBeats(BpmTrackData data) {
+    final raw = data.beatsSec;
+    final m = data.tempoMultiplier;
+    if (raw.isEmpty || (m - 1.0).abs() < 1e-3) return raw;
+    if (m > 1.5) {
+      final out = List<double>.filled(raw.length * 2 - 1, 0.0);
+      for (var i = 0; i < raw.length; i++) {
+        out[i * 2] = raw[i];
+        if (i + 1 < raw.length) {
+          out[i * 2 + 1] = 0.5 * (raw[i] + raw[i + 1]);
+        }
+      }
+      return out;
+    }
+    if (m < 0.75) {
+      final cnt = (raw.length + 1) ~/ 2;
+      return List<double>.generate(cnt, (i) => raw[i * 2]);
+    }
+    return raw;
+  }
+
+  int _bar1BeatIndex(BpmTrackData data) {
+    final bpb = beatsPerBar;
+    final dbMod = ((data.downbeatShift % bpb) + bpb) % bpb;
+    // Scale firstActiveBeatIndex if user toggled 0.5x/2x
+    final scaledFirst = (data.firstActiveBeatIndex * data.tempoMultiplier)
+        .round()
+        .clamp(0, 100000);
+    // Find downbeat index closest to scaledFirst (snapping forward/nearest)
+    final rem = ((scaledFirst - dbMod) % bpb + bpb) % bpb;
+    final baseDownbeat = rem <= bpb / 2
+        ? scaledFirst - rem
+        : scaledFirst + (bpb - rem);
+    return baseDownbeat + data.barOriginOffset * bpb;
+  }
+
+  double _beatIndexToSec(BpmTrackData data, int beatIdx) {
+    if (data.isSteady) {
+      final period = 60.0 / max(1.0, data.effectiveBpm);
+      return data.customPhaseOffsetSec + beatIdx * period;
+    }
+    final beats = _scaledVariableBeats(data);
+    if (beats.isEmpty) return 0.0;
+    if (beatIdx >= 0 && beatIdx < beats.length) {
+      return beats[beatIdx];
+    }
+    final fallbackPeriod = 60.0 / max(1.0, data.effectiveBpm);
+    if (beatIdx < 0) {
+      return beats.first + beatIdx * fallbackPeriod;
+    }
+    return beats.last + (beatIdx - (beats.length - 1)) * fallbackPeriod;
+  }
+
+  double _secToBeatFloat(BpmTrackData data, double tSec) {
+    if (data.isSteady) {
+      final period = 60.0 / max(1.0, data.effectiveBpm);
+      return (tSec - data.customPhaseOffsetSec) / period;
+    }
+    final beats = _scaledVariableBeats(data);
+    if (beats.isEmpty) return 0.0;
+    if (tSec <= beats.first) {
+      final p = 60.0 / max(1.0, data.effectiveBpm);
+      return (tSec - beats.first) / p;
+    }
+    if (tSec >= beats.last) {
+      final p = 60.0 / max(1.0, data.effectiveBpm);
+      return (beats.length - 1) + (tSec - beats.last) / p;
+    }
+    var lo = 0;
+    var hi = beats.length - 1;
+    while (lo + 1 < hi) {
+      final mid = (lo + hi) >> 1;
+      if (beats[mid] <= tSec) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    final span = max(1e-4, beats[hi] - beats[lo]);
+    return lo + (tSec - beats[lo]) / span;
+  }
+
+  /// Exact start timestamp (in seconds) of 1-based [barNumber].
+  double barStartSec(BpmTrackData data, int barNumber) {
+    final beatIdx = _bar1BeatIndex(data) + (barNumber - 1) * beatsPerBar;
+    final dur = _effectiveDurationSec(data);
+    return _beatIndexToSec(data, beatIdx).clamp(0.0, dur);
+  }
+
+  /// 1-based bar number containing [tSec].
+  int barNumberAt(BpmTrackData data, double tSec) {
+    final beatF = _secToBeatFloat(data, tSec);
+    // Slight +15ms tolerance so being 5ms before Beat 1 already counts as that bar
+    final bpb = beatsPerBar;
+    final relBeats = beatF - _bar1BeatIndex(data) + 0.04;
+    return (relBeats / bpb).floor() + 1;
+  }
+
+  double _effectiveDurationSec(BpmTrackData data) {
+    final playerDur = _playerCtr.durationInMilliseconds / 1000.0;
+    if (playerDur > 0) return playerDur;
+    return data.durationSec > 0 ? data.durationSec : 300.0;
+  }
+
+  void _updateCurrentBarFromPosition() {
+    final data = trackData.value;
+    final player = _playerCtr.videoPlayerController;
+    if (data == null || player == null) return;
+    currentBar.value = barNumberAt(
+      data,
+      player.state.position.inMilliseconds / 1000.0,
+    );
+  }
+
+  /// Quickly loops [count] bars starting at current bar (or the previous [count] bars
+  /// when [previous] is true, ideal when reacting right after a tricky drum fill).
+  Future<void> quickLoopBars(int count, {bool previous = false}) async {
+    if (!isSupported) return;
+    if (trackData.value == null || status.value != MetronomeStatus.ready) {
+      await analyzeCurrentTrack(force: false);
+      if (trackData.value == null || status.value != MetronomeStatus.ready) {
+        return;
+      }
+    }
+    final data = trackData.value!;
+    final player = _playerCtr.videoPlayerController;
+    if (player == null) return;
+
+    final nowSec = player.state.position.inMilliseconds / 1000.0;
+    final cur = barNumberAt(data, nowSec);
+    final int startBar;
+    final int endBar;
+    if (previous) {
+      // Loop the [count] bars that just finished (or ending at cur - 1 / cur)
+      final beatInBar =
+          _secToBeatFloat(data, nowSec) -
+          (_bar1BeatIndex(data) + (cur - 1) * beatsPerBar);
+      // If we are still in the first half of [cur], loop ends at [cur - 1]
+      endBar = beatInBar < beatsPerBar * 0.45 ? cur - 1 : cur;
+      startBar = endBar - count + 1;
+    } else {
+      startBar = cur;
+      endBar = cur + count - 1;
+    }
+    await setBarLoop(startBar, endBar, seekToStart: true);
+  }
+
+  /// Marks Point A at the current bar's Beat 1.
+  Future<void> markLoopA() async {
+    final data = trackData.value;
+    final player = _playerCtr.videoPlayerController;
+    if (data == null || player == null) return;
+    final cur = barNumberAt(data, player.state.position.inMilliseconds / 1000.0);
+    pendingLoopABar.value = cur;
+    if (loopEnabled.value && loopEndBar.value != null && cur <= loopEndBar.value!) {
+      await setBarLoop(cur, loopEndBar.value!, seekToStart: false);
+    } else {
+      SmartDialog.showToast('已标记起点 A：第 $cur 小节，请继续播放后点击「设 B 点」');
+    }
+  }
+
+  /// Marks Point B at the current bar's end and immediately activates the bar loop.
+  Future<void> markLoopB() async {
+    final data = trackData.value;
+    final player = _playerCtr.videoPlayerController;
+    if (data == null || player == null) return;
+    final cur = barNumberAt(data, player.state.position.inMilliseconds / 1000.0);
+    final a = pendingLoopABar.value ?? loopStartBar.value;
+    if (a == null) {
+      SmartDialog.showToast('请先点击「设 A 点」标记起始小节');
+      return;
+    }
+    final start = min(a, cur);
+    final end = max(a, cur);
+    pendingLoopABar.value = null;
+    await setBarLoop(start, end, seekToStart: true);
+  }
+
+  /// Applies a sample-accurate libmpv AB loop aligned to [startBar]..[endBar] (inclusive).
+  Future<void> setBarLoop(
+    int startBar,
+    int endBar, {
+    bool seekToStart = true,
+  }) async {
+    final data = trackData.value;
+    final player = _playerCtr.videoPlayerController;
+    if (data == null || player == null) return;
+
+    final sBar = min(startBar, endBar);
+    final eBar = max(startBar, endBar);
+    final dur = _effectiveDurationSec(data);
+
+    // Optional 1-bar pre-roll lead-in before startBar
+    final effStartBar = loopLeadIn.value ? sBar - 1 : sBar;
+    var aSec = barStartSec(data, effStartBar);
+    var bSec = barStartSec(data, eBar + 1);
+
+    // Clamp safely within valid media range
+    if (bSec <= aSec + 0.15) {
+      bSec = min(dur, aSec + max(0.5, beatsPerBar * 60.0 / max(1.0, data.effectiveBpm)));
+    }
+    if (aSec >= dur - 0.1) {
+      SmartDialog.showToast('所选小节超出音频时长范围');
+      return;
+    }
+
+    loopStartBar.value = sBar;
+    loopEndBar.value = eBar;
+    loopStartSec.value = aSec;
+    loopEndSec.value = bSec;
+    loopEnabled.value = true;
+    pendingLoopABar.value = null;
+
+    // Enable frame/sample-accurate hr-seek + native C-layer mpv AB loop
+    player
+      ..setProperty('hr-seek', 'yes')
+      ..setProperty('ab-loop-a', aSec.toStringAsFixed(4))
+      ..setProperty('ab-loop-b', bSec.toStringAsFixed(4));
+
+    final curSec = player.state.position.inMilliseconds / 1000.0;
+    if (seekToStart || curSec < aSec - 0.05 || curSec >= bSec) {
+      await _playerCtr.seekTo(Duration(milliseconds: (aSec * 1000).round()));
+    }
+
+    final barCnt = eBar - sBar + 1;
+    final leadText = loopLeadIn.value ? '（含第 ${sBar - 1} 小节预备）' : '';
+    SmartDialog.showToast('循环第 $sBar ~ $eBar 小节（$barCnt 小节）$leadText');
+  }
+
+  Future<void> shiftLoopBars(int deltaBars) async {
+    if (!loopEnabled.value ||
+        loopStartBar.value == null ||
+        loopEndBar.value == null) {
+      return;
+    }
+    await setBarLoop(
+      loopStartBar.value! + deltaBars,
+      loopEndBar.value! + deltaBars,
+      seekToStart: true,
+    );
+  }
+
+  Future<void> adjustLoopStart(int delta) async {
+    if (!loopEnabled.value ||
+        loopStartBar.value == null ||
+        loopEndBar.value == null) {
+      return;
+    }
+    final nextStart = min(loopEndBar.value!, loopStartBar.value! + delta);
+    await setBarLoop(nextStart, loopEndBar.value!, seekToStart: true);
+  }
+
+  Future<void> adjustLoopEnd(int delta) async {
+    if (!loopEnabled.value ||
+        loopStartBar.value == null ||
+        loopEndBar.value == null) {
+      return;
+    }
+    final nextEnd = max(loopStartBar.value!, loopEndBar.value! + delta);
+    await setBarLoop(loopStartBar.value!, nextEnd, seekToStart: false);
+  }
+
+  Future<void> toggleLoopLeadIn(bool enabled) async {
+    loopLeadIn.value = enabled;
+    if (loopEnabled.value &&
+        loopStartBar.value != null &&
+        loopEndBar.value != null) {
+      await setBarLoop(
+        loopStartBar.value!,
+        loopEndBar.value!,
+        seekToStart: true,
+      );
+    }
+  }
+
+  Future<void> jumpToLoopStart() async {
+    final aSec = loopStartSec.value;
+    if (!loopEnabled.value || aSec == null) return;
+    await _playerCtr.seekTo(Duration(milliseconds: (aSec * 1000).round()));
+  }
+
+  void clearLoop({bool showToast = false}) {
+    final player = _playerCtr.videoPlayerController;
+    if (player != null && (loopEnabled.value || loopStartSec.value != null)) {
+      player
+        ..setProperty('ab-loop-a', 'no')
+        ..setProperty('ab-loop-b', 'no');
+    }
+    loopEnabled.value = false;
+    loopStartBar.value = null;
+    loopEndBar.value = null;
+    loopStartSec.value = null;
+    loopEndSec.value = null;
+    pendingLoopABar.value = null;
+    if (showToast) {
+      SmartDialog.showToast('已关闭小节循环');
+    }
+  }
+
+  Future<void> _reapplyActiveLoopIfNeeded() async {
+    if (loopEnabled.value &&
+        loopStartBar.value != null &&
+        loopEndBar.value != null) {
+      await setBarLoop(
+        loopStartBar.value!,
+        loopEndBar.value!,
+        seekToStart: false,
+      );
+    }
+  }
+
+  /// Sets the currently playing bar as Bar 1 (re-indexes bar numbers to match a score).
+  void setCurrentBarAsBarOne() {
+    final data = trackData.value;
+    final player = _playerCtr.videoPlayerController;
+    if (data == null || player == null) return;
+
+    final cur = barNumberAt(data, player.state.position.inMilliseconds / 1000.0);
+    final shift = cur - 1;
+    if (shift == 0) {
+      SmartDialog.showToast('当前已是第 1 小节');
+      return;
+    }
+    data.barOriginOffset += shift;
+    if (loopStartBar.value != null) loopStartBar.value = loopStartBar.value! - shift;
+    if (loopEndBar.value != null) loopEndBar.value = loopEndBar.value! - shift;
+    if (pendingLoopABar.value != null) {
+      pendingLoopABar.value = pendingLoopABar.value! - shift;
+    }
+    currentBar.value = 1;
+    trackData.refresh();
+    _persistCurrentTrack();
+    SmartDialog.showToast('已将当前小节设为第 1 小节');
   }
 
   // --- Practice Calibration Actions ---
@@ -538,6 +919,8 @@ class MetronomeController {
     trackData.refresh();
     _persistCurrentTrack();
     await _invokeQuiet('updateParams', {'tempoMultiplier': mult});
+    _updateCurrentBarFromPosition();
+    await _reapplyActiveLoopIfNeeded();
   }
 
   Future<void> nudgeBpm(double delta) async {
@@ -548,6 +931,7 @@ class MetronomeController {
     trackData.refresh();
     _persistCurrentTrack();
     await _invokeQuiet('updateParams', {'bpm': data.customBpm});
+    await _reapplyActiveLoopIfNeeded();
   }
 
   Future<void> resetTrackEdits() async {
@@ -557,11 +941,14 @@ class MetronomeController {
       ..tempoMultiplier = 1.0
       ..customBpm = data.bpm
       ..customPhaseOffsetSec = data.phaseOffsetSec
-      ..downbeatShift = data.downbeatIndex;
+      ..downbeatShift = data.downbeatIndex
+      ..barOriginOffset = 0;
     trackData.refresh();
     _persistCurrentTrack();
     await _configureNativeTrack(data);
     await syncPlayback(forceSnap: true);
+    _updateCurrentBarFromPosition();
+    await _reapplyActiveLoopIfNeeded();
   }
 
   /// Aligns Beat 1 (strong beat) precisely to the current video playback position.
@@ -586,7 +973,6 @@ class MetronomeController {
         'downbeatShift': data.downbeatShift,
       });
     } else if (data.beatsSec.isNotEmpty) {
-      // Find nearest beat to current position and make it Beat 1
       var bestIdx = 0;
       var bestDist = double.infinity;
       for (var i = 0; i < data.beatsSec.length; i++) {
@@ -603,6 +989,8 @@ class MetronomeController {
       await _invokeQuiet('updateParams', {'downbeatShift': data.downbeatShift});
     }
     await syncPlayback(forceSnap: true);
+    _updateCurrentBarFromPosition();
+    await _reapplyActiveLoopIfNeeded();
     SmartDialog.showToast('已将当前时刻对齐为第 1 拍');
   }
 
@@ -610,6 +998,8 @@ class MetronomeController {
     timeSignature.value = sig;
     GStorage.setting.put(SettingBoxKey.metronomeTimeSig, sig);
     await _invokeQuiet('updateParams', {'timeSignature': sig});
+    _updateCurrentBarFromPosition();
+    await _reapplyActiveLoopIfNeeded();
   }
 
   Future<void> setVolume(double vol) async {
@@ -630,6 +1020,7 @@ class MetronomeController {
     if (!isSupported) return;
     _analysisSeq++;
     _pendingModeAfterAnalysis = null;
+    clearLoop(showToast: false);
     _restoreMuteIfNeeded();
     _invokeQuiet('cancelAnalyze');
     _invokeQuiet('setEnabled', {'enabled': false});

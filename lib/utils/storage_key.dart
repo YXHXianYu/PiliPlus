@@ -271,7 +271,7 @@ abstract final class LocalCacheKey {
       danmakuFilterRules = 'danmakuFilterRules',
       mixinKey = 'mixinKey',
       timeStamp = 'timeStamp',
-      metronomeBpmCache = 'metronomeBpmCacheV3';
+      metronomeBpmCache = 'metronomeBpmCacheV4';
 }
 
 abstract final class VideoBoxKey {

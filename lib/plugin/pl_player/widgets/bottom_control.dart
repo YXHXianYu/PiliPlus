@@ -124,6 +124,52 @@ class BottomControl extends StatelessWidget {
                           segments: videoDetailController.segmentProgressList,
                         ),
                       ),
+                    Obx(() {
+                      final m = controller.metronome;
+                      if (!m.loopEnabled.value) return const SizedBox.shrink();
+                      final aSec = m.loopStartSec.value;
+                      final bSec = m.loopEndSec.value;
+                      final totalSec = controller.durationInMilliseconds / 1000.0;
+                      if (aSec == null || bSec == null || totalSec <= 0) {
+                        return const SizedBox.shrink();
+                      }
+                      final startFrac = (aSec / totalSec).clamp(0.0, 1.0);
+                      final endFrac = (bSec / totalSec).clamp(startFrac, 1.0);
+                      return Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 5.25,
+                        child: IgnorePointer(
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final w = constraints.maxWidth;
+                              final left = w * startFrac;
+                              final width = ((endFrac - startFrac) * w)
+                                  .clamp(4.0, w - left);
+                              return SizedBox(
+                                height: 3.5,
+                                child: Stack(
+                                  children: [
+                                    Positioned(
+                                      left: left,
+                                      width: width,
+                                      top: 0,
+                                      bottom: 0,
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: Colors.amberAccent,
+                                          borderRadius: BorderRadius.circular(2),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      );
+                    }),
                     if (controller.showViewPoints &&
                         videoDetailController.viewPointList.isNotEmpty &&
                         videoDetailController.showVP.value)
