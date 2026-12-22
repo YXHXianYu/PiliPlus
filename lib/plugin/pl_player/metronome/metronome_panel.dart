@@ -152,16 +152,16 @@ class MetronomePanel extends StatelessWidget {
                 onChanged: ctr.setVolume,
               ),
 
-              // Manual sync offset slider (-200..+200 ms)
+              // Manual sync offset slider (-300..+300 ms)
               _buildSliderRow(
                 context: context,
                 label: '同步微调',
                 valueText:
                     '${ctr.manualOffsetMs.value >= 0 ? '+' : ''}${ctr.manualOffsetMs.value.round()} ms',
                 value: ctr.manualOffsetMs.value,
-                min: -200,
-                max: 200,
-                divisions: 80,
+                min: -300,
+                max: 300,
+                divisions: 120,
                 onChanged: ctr.setManualOffsetMs,
               ),
               Row(
@@ -308,8 +308,8 @@ class MetronomePanel extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               speed != 1.0
-                  ? '当前倍速 ${speed}x → 实际 ${(data.effectiveBpm * speed).toStringAsFixed(1)} BPM · 置信度 ${(data.confidence * 100).round()}%'
-                  : '置信度 ${(data.confidence * 100).round()}% · 耗时 ${data.analysisTimeMs}ms',
+                  ? '倍速 ${speed}x → ${(data.effectiveBpm * speed).toStringAsFixed(1)} BPM · 相位 ${(data.customPhaseOffsetSec * 1000).round()}ms · 重拍 #${data.downbeatShift + 1}'
+                  : '相位 ${(data.customPhaseOffsetSec * 1000).round()}ms · 重拍 #${data.downbeatShift + 1} · 置信度 ${(data.confidence * 100).round()}% · ${data.analysisTimeMs}ms',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: cs.onSurfaceVariant,
               ),

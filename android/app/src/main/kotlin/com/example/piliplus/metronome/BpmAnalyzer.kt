@@ -61,6 +61,15 @@ class StreamingOnsetExtractor(
     private var fluxArr = FloatArray(16384)
     private var lowFluxArr = FloatArray(16384)
     private var rmsArr = FloatArray(16384)
+
+    // Compact harmonic spectrum (30..2500 Hz, downsampled 4x in time ≈ 21.5 Hz)
+    // for beat-to-beat chord/timbral novelty downbeat (Beat 1) detection
+    val harmonicBandCount: Int
+    val harmonicStepFrames: Int = 4
+    private var harmSpecArr = FloatArray(4096 * 24)
+    var harmonicFrameCount: Int = 0
+        private set
+
     var frameCount: Int = 0
         private set
 
@@ -86,11 +95,13 @@ class StreamingOnsetExtractor(
         }
 
         var lowCount = 0
+        var harmCount = 0
         bandWeights = Array(numBands) { b ->
             val leftHz = centers[b]
             val midHz = centers[b + 1]
             val rightHz = centers[b + 2]
             if (midHz <= 165.0) lowCount++
+            if (midHz <= 2500.0) harmCount++
 
             // Emphasize kick/bass slightly, keep mids strong for snare/melody/piano, tame hi-hat noise
             bandImportance[b] = when {
@@ -123,6 +134,8 @@ class StreamingOnsetExtractor(
             w
         }
         lowBandCount = lowCount.coerceIn(1, numBands)
+        harmonicBandCount = harmCount.coerceIn(1, numBands)
+        harmSpecArr = FloatArray(4096 * harmonicBandCount)
     }
 
     fun feed(samples: FloatArray, count: Int) {
@@ -216,6 +229,21 @@ class StreamingOnsetExtractor(
             }
         }
 
+        if (frameCount % harmonicStepFrames == 0) {
+            val needed = (harmonicFrameCount + 1) * harmonicBandCount
+            if (needed > harmSpecArr.size) {
+                harmSpecArr = harmSpecArr.copyOf(harmSpecArr.size * 2)
+            }
+            System.arraycopy(
+                currBands,
+                0,
+                harmSpecArr,
+                harmonicFrameCount * harmonicBandCount,
+                harmonicBandCount,
+            )
+            harmonicFrameCount++
+        }
+
         val tmp = prev2Bands
         prev2Bands = prev1Bands
         prev1Bands = currBands
@@ -237,6 +265,7 @@ class StreamingOnsetExtractor(
     fun getFluxCopy(): FloatArray = fluxArr.copyOf(frameCount)
     fun getLowFluxCopy(): FloatArray = lowFluxArr.copyOf(frameCount)
     fun getRmsCopy(): FloatArray = rmsArr.copyOf(frameCount)
+    fun getHarmonicSpecCopy(): FloatArray = harmSpecArr.copyOf(harmonicFrameCount * harmonicBandCount)
 }
 
 data class BpmAnalysisResult(
@@ -414,11 +443,16 @@ object BpmAnalyzer {
             confidence = (0.5 * acConfidence + 0.5 * (steadyFit?.inlierRatio ?: 0.3)).coerceIn(0.0, 1.0)
         }
 
-        // 8. Estimate Beat 1 (downbeat residue mod 4) using sub-bass & total onset emphasis
+        // 8. Estimate Beat 1 (downbeat residue mod 4) via harmonic spectral novelty + first-active-beat + bass onset
         val downbeatIndex = estimateDownbeatResidue(
             beatsSec = finalBeatsSec,
             odf = odf,
             lowOdf = lowOdf,
+            rms = rms,
+            harmSpec = extractor.getHarmonicSpecCopy(),
+            harmBandCount = extractor.harmonicBandCount,
+            harmStepFrames = extractor.harmonicStepFrames,
+            harmFrameCount = extractor.harmonicFrameCount,
             frameRate = frameRate,
             firstPtsSec = firstPtsSec,
             frameCenterOffsetSec = frameCenterOffsetSec,
@@ -901,16 +935,11 @@ object BpmAnalyzer {
         initialOffset: Double,
         durationSec: Double,
     ): Double {
-        val baseOffset = ((initialOffset % period) + period) % period
         val endSec = firstPtsSec + durationSec
-        var bestDelta = 0.0
-        var bestScore = Double.NEGATIVE_INFINITY
 
-        for (ms in -25..25) {
-            val delta = ms * 0.001
-            val start = baseOffset + delta
+        fun evalPhase(phase: Double): Double {
             var score = 0.0
-            var t = start
+            var t = phase
             while (t < endSec) {
                 val f = (t - firstPtsSec - frameCenterOffsetSec) * frameRate
                 val i0 = f.toInt()
@@ -920,12 +949,35 @@ object BpmAnalyzer {
                 }
                 t += period
             }
-            if (score > bestScore) {
-                bestScore = score
-                bestDelta = delta
+            return score
+        }
+
+        // Full-period 360-degree coarse search (2ms step) so off-beat phase lock is impossible
+        val periodMs = max(50, (period * 1000.0).roundToInt())
+        var bestPhase = ((initialOffset % period) + period) % period
+        var bestScore = Double.NEGATIVE_INFINITY
+        var ms = 0
+        while (ms < periodMs) {
+            val ph = ms * 0.001
+            val s = evalPhase(ph)
+            if (s > bestScore) {
+                bestScore = s
+                bestPhase = ph
+            }
+            ms += 2
+        }
+
+        // Fine 1ms sweep around global best phase
+        var refinedPhase = bestPhase
+        for (dMs in -6..6) {
+            val ph = ((bestPhase + dMs * 0.001) % period + period) % period
+            val s = evalPhase(ph)
+            if (s > bestScore) {
+                bestScore = s
+                refinedPhase = ph
             }
         }
-        return baseOffset + bestDelta
+        return refinedPhase
     }
 
     private fun generateSteadyBeats(phaseOffsetSec: Double, period: Double, endSec: Double): DoubleArray {
@@ -979,23 +1031,104 @@ object BpmAnalyzer {
         beatsSec: DoubleArray,
         odf: FloatArray,
         lowOdf: FloatArray,
+        rms: FloatArray,
+        harmSpec: FloatArray,
+        harmBandCount: Int,
+        harmStepFrames: Int,
+        harmFrameCount: Int,
         frameRate: Double,
         firstPtsSec: Double,
         frameCenterOffsetSec: Double,
     ): Int {
         if (beatsSec.size < 8) return 0
-        val residueScores = DoubleArray(4)
-        for (i in beatsSec.indices) {
+
+        val numBeats = beatsSec.size - 1
+        // 1. Beat-averaged harmonic spectrum (30..2500 Hz) & beat-to-beat L1 spectral novelty
+        //    Chord changes, bass changes, and phrase entries strongly peak on Beat 1!
+        val noveltyScores = DoubleArray(4)
+        val noveltyCounts = IntArray(4)
+        if (harmFrameCount > 4 && harmBandCount > 0) {
+            val prevAvg = FloatArray(harmBandCount)
+            val currAvg = FloatArray(harmBandCount)
+            var hasPrev = false
+            for (i in 0 until numBeats) {
+                val hf0 = (((beatsSec[i] - firstPtsSec) * frameRate) / harmStepFrames).toInt()
+                    .coerceIn(0, harmFrameCount - 1)
+                val hf1 = (((beatsSec[i + 1] - firstPtsSec) * frameRate) / harmStepFrames).toInt()
+                    .coerceIn(hf0 + 1, harmFrameCount)
+                val cnt = hf1 - hf0
+                for (b in 0 until harmBandCount) {
+                    var sum = 0f
+                    var f = hf0
+                    while (f < hf1) {
+                        sum += harmSpec[f * harmBandCount + b]
+                        f++
+                    }
+                    currAvg[b] = sum / cnt
+                }
+                if (hasPrev) {
+                    var l1 = 0.0
+                    for (b in 0 until harmBandCount) {
+                        l1 += abs(currAvg[b] - prevAvg[b])
+                    }
+                    noveltyScores[i % 4] += l1
+                    noveltyCounts[i % 4]++
+                }
+                System.arraycopy(currAvg, 0, prevAvg, 0, harmBandCount)
+                hasPrev = true
+            }
+        }
+        for (r in 0..3) {
+            if (noveltyCounts[r] > 0) noveltyScores[r] /= noveltyCounts[r]
+        }
+
+        // 2. Low-frequency kick/bass + total onset emphasis per residue
+        val onsetScores = DoubleArray(4)
+        val onsetCounts = IntArray(4)
+        val beatRms = DoubleArray(numBeats)
+        for (i in 0 until numBeats) {
             val f = ((beatsSec[i] - firstPtsSec - frameCenterOffsetSec) * frameRate).roundToInt()
             if (f in 1 until (odf.size - 1)) {
                 val total = max(odf[f], max(odf[f - 1], odf[f + 1])).toDouble()
                 val low = max(lowOdf[f], max(lowOdf[f - 1], lowOdf[f + 1])).toDouble()
-                residueScores[i % 4] += 0.75 * low + 0.25 * total
+                onsetScores[i % 4] += 0.70 * low + 0.30 * total
+                onsetCounts[i % 4]++
+            }
+            val f0 = ((beatsSec[i] - firstPtsSec) * frameRate).toInt().coerceIn(0, rms.size - 1)
+            val f1 = ((beatsSec[i + 1] - firstPtsSec) * frameRate).toInt().coerceIn(f0 + 1, rms.size)
+            var rSum = 0.0
+            for (k in f0 until f1) rSum += rms[k]
+            beatRms[i] = rSum / (f1 - f0)
+        }
+        for (r in 0..3) {
+            if (onsetCounts[r] > 0) onsetScores[r] /= onsetCounts[r]
+        }
+
+        // 3. First active musical beat (songs almost always start their first bar on Beat 1!)
+        val nonZeroRms = beatRms.filter { it > 1e-4 }.sorted()
+        var firstActiveMod = -1
+        if (nonZeroRms.isNotEmpty()) {
+            val medRms = nonZeroRms[nonZeroRms.size / 2]
+            for (i in beatRms.indices) {
+                if (beatRms[i] > medRms * 0.22) {
+                    firstActiveMod = i % 4
+                    break
+                }
             }
         }
+
+        // Normalize each cue to mean=1.0 and combine (harmonic novelty carries primary weight)
+        val novMean = max(1e-6, noveltyScores.average())
+        val onsMean = max(1e-6, onsetScores.average())
+        val combined = DoubleArray(4) { r ->
+            var s = 0.65 * (noveltyScores[r] / novMean) + 0.35 * (onsetScores[r] / onsMean)
+            if (r == firstActiveMod) s += 0.12
+            s
+        }
+
         var best = 0
         for (r in 1..3) {
-            if (residueScores[r] > residueScores[best]) best = r
+            if (combined[r] > combined[best]) best = r
         }
         return best
     }

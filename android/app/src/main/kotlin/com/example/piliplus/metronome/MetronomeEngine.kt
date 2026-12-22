@@ -269,9 +269,9 @@ class MetronomeEngine {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(bufBytes)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-        }
+        // Intentionally keep standard PERFORMANCE_MODE_NONE so AudioTrack routes through
+        // the same AudioFlinger mixer/HAL latency path as libmpv's ao=opensles/audiotrack
+        // (PERFORMANCE_MODE_LOW_LATENCY FastMixer bypasses deep-buffer latency and fires ~60-100ms early).
 
         val track = builder.build()
         val bufferFrames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -356,7 +356,7 @@ class MetronomeEngine {
                 if (!shouldRun) {
                     if (trackActive) {
                         try {
-                            track.pause()
+                            track.stop()
                             track.flush()
                         } catch (_: IllegalStateException) {
                         }

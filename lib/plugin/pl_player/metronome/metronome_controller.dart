@@ -597,7 +597,7 @@ class MetronomeController {
   }
 
   Future<void> setManualOffsetMs(double ms) async {
-    final clamped = ms.clamp(-200.0, 200.0);
+    final clamped = ms.clamp(-300.0, 300.0);
     manualOffsetMs.value = clamped;
     GStorage.setting.put(SettingBoxKey.metronomeOffsetMs, clamped);
     await _invokeQuiet('updateParams', {'manualOffsetMs': clamped});

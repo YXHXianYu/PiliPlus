@@ -276,7 +276,8 @@ object AudioDecoder {
                     }
 
                     outIdx >= 0 -> {
-                        if (info.size > 0) {
+                        val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        if (info.size > 0 && !isCodecConfig) {
                             if (firstPtsSec.isNaN() && info.presentationTimeUs >= 0) {
                                 firstPtsSec = info.presentationTimeUs / 1_000_000.0
                             }
