@@ -262,7 +262,8 @@ abstract final class SettingBoxKey {
       foldDepth = 'foldDepth',
       metronomeVolume = 'metronomeVolume',
       metronomeTimeSig = 'metronomeTimeSig',
-      metronomeOffsetMs = 'metronomeOffsetMs';
+      metronomeOffsetMs = 'metronomeOffsetMs',
+      updateMirrorPrefix = 'updateMirrorPrefix';
 }
 
 abstract final class LocalCacheKey {

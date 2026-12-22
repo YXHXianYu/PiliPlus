@@ -142,6 +142,7 @@ class _AboutPageState extends State<AboutPage> {
                       ? null
                       : () => Utils.copyText(currentVersion),
                   title: const Text('当前版本'),
+                  subtitle: Text('点击检查更新', style: subTitleStyle),
                   leading: const Icon(Icons.commit_outlined),
                   trailing: Text(
                     currentVersion,
@@ -172,8 +173,14 @@ Commit Hash: ${BuildConfig.commitHash}''',
                 ListTile(
                   onTap: () => PageUtils.launchURL(Constants.sourceCodeUrl),
                   leading: const Icon(Icons.code),
-                  title: const Text('Source Code'),
+                  title: const Text('当前仓库 (Fork)'),
                   subtitle: Text(Constants.sourceCodeUrl, style: subTitleStyle),
+                ),
+                ListTile(
+                  onTap: () => PageUtils.launchURL(Constants.upstreamUrl),
+                  leading: const Icon(Icons.account_tree_outlined),
+                  title: const Text('上游原仓库 (PiliPlus)'),
+                  subtitle: Text(Constants.upstreamUrl, style: subTitleStyle),
                 ),
                 if (Platform.isAndroid)
                   ListTile(

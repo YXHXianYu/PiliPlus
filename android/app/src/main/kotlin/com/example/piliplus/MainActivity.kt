@@ -10,16 +10,21 @@ import io.flutter.embedding.engine.FlutterEngine
 
 class MainActivity : AudioServiceActivity() {
     private var metronomePlugin: MetronomePlugin? = null
+    private var updatePlugin: UpdatePlugin? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         metronomePlugin?.dispose()
         metronomePlugin = MetronomePlugin(this, flutterEngine.dartExecutor.binaryMessenger)
+        updatePlugin?.dispose()
+        updatePlugin = UpdatePlugin(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     override fun onDestroy() {
         metronomePlugin?.dispose()
         metronomePlugin = null
+        updatePlugin?.dispose()
+        updatePlugin = null
         super.onDestroy()
     }
 
