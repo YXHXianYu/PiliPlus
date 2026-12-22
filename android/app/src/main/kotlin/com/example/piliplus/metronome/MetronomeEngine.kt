@@ -3,11 +3,9 @@ package com.example.piliplus.metronome
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.os.Build
 import android.os.Process
-import android.os.SystemClock
 import java.util.Arrays
 import kotlin.math.PI
 import kotlin.math.abs
@@ -172,7 +170,7 @@ class MetronomeEngine {
         isPlaying: Boolean,
         forceSnap: Boolean,
     ) {
-        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val nowNs = System.nanoTime()
         val posSec = max(0.0, positionMs / 1000.0)
         val clampedSpeed = speed.coerceIn(0.25, 4.0)
 
@@ -306,10 +304,9 @@ class MetronomeEngine {
             val mixBuf = FloatArray(chunkFrames)
             val pcmBuf = ShortArray(chunkFrames)
             val voices = Array(6) { ActiveVoice() }
-            val timestamp = AudioTimestamp()
 
             var framesWritten = 0L
-            var smoothedLatencySec = min(0.045, bufferFrames.toDouble() / sampleRate.toDouble())
+            var smoothedLatencySec = min(0.035, bufferFrames.toDouble() / sampleRate.toDouble())
             var lastTriggeredKey = Long.MIN_VALUE
             var prevChunkEndMediaSec = Double.NaN
             var trackActive = false
@@ -395,17 +392,19 @@ class MetronomeEngine {
                     prevChunkEndMediaSec = Double.NaN
                 }
 
-                val nowNs = SystemClock.elapsedRealtimeNanos()
+                val nowNs = System.nanoTime()
 
-                // Estimate exact output latency of AudioTrack (time until newly written sample exits AudioFlinger)
-                val rawLatencySec = if (framesWritten > 0 && track.getTimestamp(timestamp)) {
-                    val queuedFrames = (framesWritten - timestamp.framePosition).coerceIn(0L, bufferFrames.toLong() * 2L)
-                    val hwAgeSec = (nowNs - timestamp.nanoTime) * 1e-9
-                    (queuedFrames.toDouble() / sampleRate.toDouble() - hwAgeSec).coerceIn(0.004, 0.140)
+                // Measure ONLY local AudioTrack ring-buffer latency before AudioFlinger
+                // (via playbackHeadPosition, excluding downstream Bluetooth A2DP sink delay
+                // which affects libmpv and AudioTrack equally after AudioFlinger mixing).
+                val headPos = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                val queuedFrames = if (framesWritten > headPos) {
+                    (framesWritten - headPos).coerceIn(0L, bufferFrames.toLong())
                 } else {
-                    (min(framesWritten, bufferFrames.toLong()).toDouble() / sampleRate.toDouble())
-                        .coerceIn(0.008, 0.080)
+                    min(framesWritten, bufferFrames.toLong())
                 }
+                val rawLatencySec = (queuedFrames.toDouble() / sampleRate.toDouble())
+                    .coerceIn(0.004, 0.080)
                 smoothedLatencySec += (rawLatencySec - smoothedLatencySec) * 0.15
 
                 // Current media playback time + lookahead for AudioTrack's own output buffer + user offset

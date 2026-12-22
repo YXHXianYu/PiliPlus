@@ -51,7 +51,7 @@ class StreamingOnsetExtractor(
     private val fftIm = FloatArray(fftSize)
     private val mag = FloatArray(numBins)
 
-    // History of 2 previous log-band spectra for SuperFlux lag=2 (23ms attack rise)
+    // History of 2 previous log-band spectra for SuperFlux lag=2 (~23ms attack rise)
     private var prev2Bands = FloatArray(numBands)
     private var prev1Bands = FloatArray(numBands)
     private var currBands = FloatArray(numBands)
@@ -92,7 +92,7 @@ class StreamingOnsetExtractor(
             val rightHz = centers[b + 2]
             if (midHz <= 165.0) lowCount++
 
-            // Emphasize kick/bass slightly, keep mids strong for melody/piano/guitar, tame hi-hat noise
+            // Emphasize kick/bass slightly, keep mids strong for snare/melody/piano, tame hi-hat noise
             bandImportance[b] = when {
                 midHz < 220.0 -> 1.35f
                 midHz < 2500.0 -> 1.00f
@@ -135,7 +135,6 @@ class StreamingOnsetExtractor(
             i += copy
             if (frameFill == fftSize) {
                 processFrame()
-                // Shift by hopSize
                 System.arraycopy(frameBuf, hopSize, frameBuf, 0, fftSize - hopSize)
                 frameFill = fftSize - hopSize
             }
@@ -187,7 +186,6 @@ class StreamingOnsetExtractor(
             mag[k] = sqrt(re * re + im * im)
         }
 
-        // Compute log-compressed Mel band energies
         for (b in 0 until numBands) {
             val start = bandStarts[b]
             val end = bandEnds[b]
@@ -218,7 +216,6 @@ class StreamingOnsetExtractor(
             }
         }
 
-        // Rotate band history without allocating
         val tmp = prev2Bands
         prev2Bands = prev1Bands
         prev1Bands = currBands
@@ -253,20 +250,23 @@ data class BpmAnalysisResult(
 )
 
 /**
- * Hybrid DSP BPM & Beat Tracker:
+ * Hybrid MIR DSP BPM & Beat Tracker (v2):
  * 1. Adaptive-thresholded SuperFlux onset envelope
- * 2. Multi-harmonic autocorrelation + Ellis log-normal tempo prior (55..210 BPM)
- * 3. Ellis (2007) dynamic programming beat tracking (librosa-compatible core)
- * 4. Robust linear grid fitting (RANSAC / Huber) to detect steady-tempo tracks:
- *    - Studio/DAW tracks lock onto a zero-jitter exact grid + fine 1ms onset phase alignment
+ * 2. FFT-accelerated autocorrelation + fractional bar-hierarchy comb (duple 1T/2T/4T/8T & triple 1T/3T/6T)
+ *    evaluated on a continuous BPM grid (eliminating integer-lag quantization aliasing!)
+ * 3. Octave & 3:2 polyrhythm disambiguation via direct on-beat vs off-beat onset verification
+ * 4. Ellis (2007) dynamic programming beat tracking (librosa-compatible core)
+ * 5. Full-precision robust linear grid fit (RANSAC/Huber) + 1ms phase cross-correlation:
+ *    - Studio/DAW tracks lock onto exact full-precision BPM with 0ms beat-to-beat drift
  *    - Live/variable tracks retain smoothed DP beats with intro/outro extrapolation
- * 5. Downbeat (Beat 1) residue estimation in 4/4 via low-frequency & total onset emphasis
+ * 6. Downbeat (Beat 1) residue estimation in 4/4 via sub-bass & total onset emphasis
  */
 object BpmAnalyzer {
-    private const val MIN_BPM = 55.0
+    private const val MIN_BPM = 58.0
     private const val MAX_BPM = 210.0
-    private const val PRIOR_CENTER_BPM = 118.0
-    private const val PRIOR_OCTAVE_STD = 0.85
+    private const val BPM_STEP = 0.25
+    private const val PRIOR_CENTER_BPM = 122.0
+    private const val PRIOR_OCTAVE_STD = 1.35
     private const val DP_TIGHTNESS = 100.0
 
     fun analyze(
@@ -295,100 +295,75 @@ object BpmAnalyzer {
             throw AudioDecoder.AnalysisException("SILENT_AUDIO", "音频几乎为静音，无法识别 BPM")
         }
 
-        // 2. Adaptive mean subtraction & normalization for onset strength envelope
+        // 2. Adaptive mean subtraction & normalization
         val odf = adaptiveNormalize(rawFlux, windowHalf = (frameRate * 0.45).roundToInt())
         val lowOdf = adaptiveNormalize(rawLowFlux, windowHalf = (frameRate * 0.45).roundToInt())
 
-        // Verify onset envelope actually has rhythmic variance
         var odfEnergy = 0.0
         for (v in odf) odfEnergy += v * v
         if (odfEnergy / n < 1e-4) {
             throw AudioDecoder.AnalysisException("NO_RHYTHM", "音频缺乏明显节奏变化，无法可靠识别 BPM")
         }
 
-        // 3. Multi-harmonic autocorrelation tempogram + Ellis perceptual prior
-        val minLag = max(4, (60.0 * frameRate / MAX_BPM).toInt())
-        val maxLag = min(n / 4, (60.0 * frameRate / MIN_BPM).toInt() + 1)
-        if (maxLag <= minLag + 2) {
+        // Empirically calibrated Hann + SuperFlux lag=2 onset alignment (~18.6ms)
+        val frameCenterOffsetSec = (extractor.fftSize * 0.40) / extractor.sampleRate.toDouble()
+
+        // 3. Fast FFT autocorrelation covering up to 8*T even at MIN_BPM (~800 lags)
+        val maxAcLag = min(n / 2, ((60.0 * frameRate / MIN_BPM) * 8.2).toInt() + 10)
+        if (maxAcLag < 24) {
             throw AudioDecoder.AnalysisException("DURATION_TOO_SHORT", "音频过短，无法完成节拍周期估计")
         }
+        val ac = computeSmoothedAutocorrelation(odf, maxAcLag)
 
-        val acMax = min(n / 2, maxLag * 4 + 4)
-        val ac = DoubleArray(acMax + 1)
-        var ac0 = 0.0
-        for (i in 0 until n) ac0 += odf[i].toDouble() * odf[i].toDouble()
-        ac[0] = 1.0
-        val invAc0 = if (ac0 > 1e-9) 1.0 / ac0 else 0.0
+        // 4. Continuous fractional BPM scan with duple/triple bar-hierarchy comb
+        val gridCount = ((MAX_BPM - MIN_BPM) / BPM_STEP).roundToInt() + 1
+        val bpmGrid = DoubleArray(gridCount) { i -> MIN_BPM + i * BPM_STEP }
+        val combGrid = DoubleArray(gridCount)
+        val scoreGrid = DoubleArray(gridCount)
 
-        for (lag in 1..acMax) {
-            var sum = 0.0
-            val limit = n - lag
-            var i = 0
-            while (i < limit) {
-                sum += odf[i] * odf[i + lag]
-                i++
-            }
-            // Mild overlap bias correction while keeping long-lag variance bounded
-            ac[lag] = (sum * invAc0) * (n.toDouble() / limit.toDouble()).pow(0.25)
-        }
-
-        // 3-point triangular smoothing of autocorrelation
-        val acSmooth = DoubleArray(ac.size)
-        for (lag in 1 until ac.size - 1) {
-            acSmooth[lag] = 0.25 * ac[lag - 1] + 0.5 * ac[lag] + 0.25 * ac[lag + 1]
-        }
-
-        // Evaluate comb-filter tempo salience with Ellis log-normal prior
-        val tempoScore = DoubleArray(maxLag + 2)
-        var bestLag = minLag
+        var bestIdx = 0
         var bestScore = -1.0
         var totalScore = 0.0
 
-        for (lag in minLag..maxLag) {
-            val bpm = 60.0 * frameRate / lag
-            val logOct = ln(bpm / PRIOR_CENTER_BPM) / ln(2.0)
+        for (i in 0 until gridCount) {
+            val b = bpmGrid[i]
+            val t = 60.0 * frameRate / b
+            val comb = evaluateBarComb(ac, t)
+            val logOct = ln(b / PRIOR_CENTER_BPM) / ln(2.0)
             val prior = exp(-0.5 * (logOct / PRIOR_OCTAVE_STD).pow(2))
-
-            var comb = acSmooth[lag]
-            if (lag * 2 < acSmooth.size) comb += 0.50 * acSmooth[lag * 2]
-            if (lag * 3 < acSmooth.size) comb += 0.30 * acSmooth[lag * 3]
-            if (lag * 4 < acSmooth.size) comb += 0.25 * acSmooth[lag * 4]
-            if (lag / 2 >= 2) comb += 0.12 * acSmooth[lag / 2]
-
-            val score = max(0.0, comb) * prior
-            tempoScore[lag] = score
-            totalScore += score
-            if (score > bestScore) {
-                bestScore = score
-                bestLag = lag
+            val s = max(0.0, comb) * prior
+            combGrid[i] = comb
+            scoreGrid[i] = s
+            totalScore += s
+            if (s > bestScore) {
+                bestScore = s
+                bestIdx = i
             }
         }
 
-        // Parabolic peak interpolation for fractional period estimate
-        var refinedLag = bestLag.toDouble()
-        if (bestLag in (minLag + 1) until maxLag) {
-            val y0 = tempoScore[bestLag - 1]
-            val y1 = tempoScore[bestLag]
-            val y2 = tempoScore[bestLag + 1]
-            val denom = y0 - 2.0 * y1 + y2
-            if (abs(denom) > 1e-12) {
-                val delta = (0.5 * (y0 - y2) / denom).coerceIn(-0.5, 0.5)
-                refinedLag = bestLag + delta
-            }
-        }
-        val estimatedBpm = (60.0 * frameRate / refinedLag).coerceIn(MIN_BPM, MAX_BPM)
+        // Parabolic refinement around top BPM grid peak
+        var estimatedBpm = refineGridPeak(bpmGrid, scoreGrid, bestIdx)
 
-        // 4. Ellis (2007) Dynamic Programming beat tracking
+        // 5. Octave & 3:2 polyrhythm disambiguation using actual onset alignment
+        estimatedBpm = disambiguateTempo(
+            initialBpm = estimatedBpm,
+            ac = ac,
+            odf = odf,
+            frameRate = frameRate,
+            frameCenterOffsetSec = frameCenterOffsetSec,
+            durationSec = durationSec,
+        ).coerceIn(MIN_BPM, MAX_BPM)
+
+        val refinedLag = 60.0 * frameRate / estimatedBpm
+
+        // 6. Ellis (2007) Dynamic Programming beat tracking
         val dpBeatFrames = runEllisDp(odf, refinedLag)
         if (dpBeatFrames.size < 4) {
             throw AudioDecoder.AnalysisException("NO_RHYTHM", "未能检测到足够多的有效拍点")
         }
 
-        // Convert frame centers to timestamps (adding FFT center offset + firstPtsSec)
-        val frameCenterOffsetSec = (extractor.fftSize * 0.5) / extractor.sampleRate.toDouble()
         val rawBeatTimes = DoubleArray(dpBeatFrames.size) { idx ->
             val f = dpBeatFrames[idx]
-            // Snap each DP beat to strongest onset peak within ±2 frames (~±23ms)
             val snapped = snapToLocalPeak(odf, f, radius = 2)
             firstPtsSec + snapped / frameRate + frameCenterOffsetSec
         }
@@ -397,15 +372,15 @@ object BpmAnalyzer {
             odf[f].toDouble()
         }
 
-        // 5. Steady-tempo detection via robust linear grid regression (RANSAC-like)
+        // 7. Full-precision steady-tempo grid detection via robust linear regression
         val steadyFit = fitSteadyGrid(
             beatTimes = rawBeatTimes,
             beatStrengths = beatStrengths,
             expectedPeriod = 60.0 / estimatedBpm,
         )
 
-        val avgScore = totalScore / max(1, (maxLag - minLag + 1))
-        val acConfidence = ((bestScore / max(1e-6, avgScore * 3.0)).coerceIn(0.0, 1.0))
+        val avgScore = totalScore / max(1, gridCount)
+        val acConfidence = (bestScore / max(1e-6, avgScore * 2.8)).coerceIn(0.0, 1.0)
 
         val finalBpm: Double
         val finalPhaseOffsetSec: Double
@@ -413,34 +388,33 @@ object BpmAnalyzer {
         val finalBeatsSec: DoubleArray
         val confidence: Double
 
-        if (steadyFit != null && steadyFit.inlierRatio >= 0.75 && steadyFit.inlierCount >= 10) {
+        if (steadyFit != null && steadyFit.inlierRatio >= 0.72 && steadyFit.inlierCount >= 10) {
             isSteady = true
-            val period = steadyFit.period
-            finalBpm = ((60.0 / period) * 10.0).roundToInt() / 10.0
-            val finePeriod = 60.0 / finalBpm
+            // Preserve full floating-point precision (no 0.1 BPM truncation -> 0ms drift over 4+ min!)
+            val exactPeriod = steadyFit.period
+            finalBpm = 60.0 / exactPeriod
 
-            // Fine 1ms phase cross-correlation against raw high-res onset envelope
             val refinedOffset = refineGridPhase(
                 odf = odf,
                 frameRate = frameRate,
                 frameCenterOffsetSec = frameCenterOffsetSec,
                 firstPtsSec = firstPtsSec,
-                period = finePeriod,
+                period = exactPeriod,
                 initialOffset = steadyFit.offset,
                 durationSec = durationSec,
             )
-            finalPhaseOffsetSec = ((refinedOffset % finePeriod) + finePeriod) % finePeriod
-            finalBeatsSec = generateSteadyBeats(finalPhaseOffsetSec, finePeriod, firstPtsSec + durationSec)
+            finalPhaseOffsetSec = ((refinedOffset % exactPeriod) + exactPeriod) % exactPeriod
+            finalBeatsSec = generateSteadyBeats(finalPhaseOffsetSec, exactPeriod, firstPtsSec + durationSec)
             confidence = (0.4 * acConfidence + 0.6 * steadyFit.inlierRatio).coerceIn(0.0, 1.0)
         } else {
             isSteady = false
-            finalBpm = (estimatedBpm * 10.0).roundToInt() / 10.0
+            finalBpm = estimatedBpm
             finalBeatsSec = extrapolateBeats(rawBeatTimes, 60.0 / finalBpm, firstPtsSec, firstPtsSec + durationSec)
             finalPhaseOffsetSec = if (finalBeatsSec.isNotEmpty()) finalBeatsSec[0] else firstPtsSec
             confidence = (0.5 * acConfidence + 0.5 * (steadyFit?.inlierRatio ?: 0.3)).coerceIn(0.0, 1.0)
         }
 
-        // 6. Estimate Beat 1 (downbeat residue mod 4) using low-frequency & total onset emphasis
+        // 8. Estimate Beat 1 (downbeat residue mod 4) using sub-bass & total onset emphasis
         val downbeatIndex = estimateDownbeatResidue(
             beatsSec = finalBeatsSec,
             odf = odf,
@@ -459,6 +433,234 @@ object BpmAnalyzer {
             beatsSec = finalBeatsSec,
             durationSec = durationSec,
         )
+    }
+
+    /**
+     * Computes autocorrelation up to [maxLag] in O(N log N) via Radix-2 FFT,
+     * with mild overlap compensation and sigma=0.75 frame Gaussian smoothing
+     * so fractional beat periods never suffer integer-lag quantization aliasing.
+     */
+    private fun computeSmoothedAutocorrelation(odf: FloatArray, maxLag: Int): DoubleArray {
+        val n = odf.size
+        var fftN = 1
+        while (fftN < n + maxLag + 16) fftN = fftN shl 1
+
+        val re = DoubleArray(fftN)
+        val im = DoubleArray(fftN)
+        for (i in 0 until n) re[i] = odf[i].toDouble()
+
+        fftInPlace(re, im, inverse = false)
+        for (i in 0 until fftN) {
+            val mag2 = re[i] * re[i] + im[i] * im[i]
+            re[i] = mag2
+            im[i] = 0.0
+        }
+        fftInPlace(re, im, inverse = true)
+
+        val ac0 = max(1e-9, re[0])
+        val raw = DoubleArray(maxLag + 1)
+        raw[0] = 1.0
+        for (lag in 1..maxLag) {
+            val overlap = (n.toDouble() / max(1, n - lag).toDouble()).pow(0.25)
+            raw[lag] = max(0.0, (re[lag] / ac0) * overlap)
+        }
+
+        // 5-tap Gaussian smooth (sigma = 0.75 frames)
+        val gk = doubleArrayOf(0.02853, 0.23390, 0.47514, 0.23390, 0.02853)
+        val smooth = DoubleArray(maxLag + 1)
+        smooth[0] = 1.0
+        for (lag in 1..maxLag) {
+            var s = 0.0
+            for (k in -2..2) {
+                val idx = (lag + k).coerceIn(0, maxLag)
+                s += raw[idx] * gk[k + 2]
+            }
+            smooth[lag] = s
+        }
+        return smooth
+    }
+
+    private fun fftInPlace(re: DoubleArray, im: DoubleArray, inverse: Boolean) {
+        val n = re.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n ushr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit ushr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        val sign = if (inverse) 1.0 else -1.0
+        var len = 2
+        while (len <= n) {
+            val half = len ushr 1
+            val ang = sign * 2.0 * PI / len
+            val wStepRe = cos(ang)
+            val wStepIm = sin(ang)
+            var i = 0
+            while (i < n) {
+                var wRe = 1.0
+                var wIm = 0.0
+                for (k in 0 until half) {
+                    val u = i + k
+                    val v = u + half
+                    val vRe = re[v] * wRe - im[v] * wIm
+                    val vIm = re[v] * wIm + im[v] * wRe
+                    re[v] = re[u] - vRe
+                    im[v] = im[u] - vIm
+                    re[u] += vRe
+                    im[u] += vIm
+                    val nextWRe = wRe * wStepRe - wIm * wStepIm
+                    wIm = wRe * wStepIm + wIm * wStepRe
+                    wRe = nextWRe
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+        if (inverse) {
+            val invN = 1.0 / n
+            for (i in 0 until n) {
+                re[i] *= invN
+                im[i] *= invN
+            }
+        }
+    }
+
+    private fun acInterp(ac: DoubleArray, lag: Double): Double {
+        if (lag < 2.0 || lag >= ac.size - 1) return 0.0
+        val i = lag.toInt()
+        val frac = lag - i
+        return ac[i] * (1.0 - frac) + ac[i + 1] * frac
+    }
+
+    private fun evaluateBarComb(ac: DoubleArray, lagT: Double): Double {
+        // Duple / 4-4 / 2-4 bar hierarchy: 1 beat, half-bar (2T), 1 bar (4T), 2 bars (8T)
+        val duple = acInterp(ac, lagT) +
+            0.85 * acInterp(ac, lagT * 2.0) +
+            0.85 * acInterp(ac, lagT * 4.0) +
+            0.50 * acInterp(ac, lagT * 8.0)
+        // Triple / 3-4 / 6-8 bar hierarchy: 1 beat, 1 bar (3T), 2 bars (6T)
+        val triple = acInterp(ac, lagT) +
+            0.75 * acInterp(ac, lagT * 3.0) +
+            0.55 * acInterp(ac, lagT * 6.0)
+        return max(duple, triple)
+    }
+
+    private fun refineGridPeak(bpmGrid: DoubleArray, scoreGrid: DoubleArray, idx: Int): Double {
+        if (idx in 1 until (bpmGrid.size - 1)) {
+            val y0 = scoreGrid[idx - 1]
+            val y1 = scoreGrid[idx]
+            val y2 = scoreGrid[idx + 1]
+            val denom = y0 - 2.0 * y1 + y2
+            if (abs(denom) > 1e-12) {
+                val delta = (0.5 * (y0 - y2) / denom).coerceIn(-0.5, 0.5)
+                return bpmGrid[idx] + delta * BPM_STEP
+            }
+        }
+        return bpmGrid[idx]
+    }
+
+    /**
+     * Resolves common MIR tempo ambiguities:
+     * 1. 3:2 polyrhythm trap (e.g. 110 BPM picked on a 165 BPM syncopated rock song)
+     * 2. Half-time error (e.g. 82.5 BPM picked on a 165 BPM song whose snares land strongly on odd beats)
+     * 3. Double-time error (e.g. 170 BPM picked on an 85 BPM song with very weak off-beats)
+     */
+    private fun disambiguateTempo(
+        initialBpm: Double,
+        ac: DoubleArray,
+        odf: FloatArray,
+        frameRate: Double,
+        frameCenterOffsetSec: Double,
+        durationSec: Double,
+    ): Double {
+        var bpm = initialBpm
+
+        // Build 3-frame local max envelope for robust on-beat / off-beat phase probing
+        val odfPeak = FloatArray(odf.size) { i ->
+            var m = odf[i]
+            if (i > 0 && odf[i - 1] > m) m = odf[i - 1]
+            if (i + 1 < odf.size && odf[i + 1] > m) m = odf[i + 1]
+            m
+        }
+
+        // Helper: returns Pair(bestOnBeatMean, correspondingOffBeatMean) at given candidate BPM
+        fun probeOnOff(candBpm: Double): Pair<Double, Double> {
+            val period = 60.0 / candBpm
+            val maxT = min(durationSec - 0.15, 180.0)
+            var bestOn = 0.0
+            var bestOff = 0.0
+            val steps = 40
+            for (s in 0 until steps) {
+                val ph = period * s / steps
+                var onSum = 0.0
+                var offSum = 0.0
+                var cnt = 0
+                var t = ph
+                while (t < maxT) {
+                    val fOn = ((t - frameCenterOffsetSec) * frameRate).roundToInt()
+                    val fOff = ((t + period * 0.5 - frameCenterOffsetSec) * frameRate).roundToInt()
+                    if (fOn in odfPeak.indices && fOff in odfPeak.indices) {
+                        onSum += odfPeak[fOn]
+                        offSum += odfPeak[fOff]
+                        cnt++
+                    }
+                    t += period
+                }
+                if (cnt > 0) {
+                    val onMean = onSum / cnt
+                    if (onMean > bestOn) {
+                        bestOn = onMean
+                        bestOff = offSum / cnt
+                    }
+                }
+            }
+            return Pair(bestOn, bestOff)
+        }
+
+        // Check 1: 3:2 polyrhythm artifact (e.g. 110 BPM when true tempo is 165 BPM / 82.5 BPM)
+        val cand15 = bpm * 1.5
+        val cand075 = bpm * 0.75
+        if (cand15 <= MAX_BPM && cand075 >= MIN_BPM) {
+            val tCur = 60.0 * frameRate / bpm
+            val t15 = 60.0 * frameRate / cand15
+            val combCur = evaluateBarComb(ac, tCur)
+            val comb15 = evaluateBarComb(ac, t15)
+            if (comb15 >= combCur * 0.90 && acInterp(ac, t15 * 4.0) > acInterp(ac, tCur * 4.0) * 1.02) {
+                val (onCur, _) = probeOnOff(bpm)
+                val (on075, _) = probeOnOff(cand075)
+                if (on075 > onCur * 1.15) {
+                    bpm = cand15
+                }
+            }
+        }
+
+        // Check 2: Half-time promotion (e.g. 82.5 BPM -> 165.0 BPM when backbeat snares are strong)
+        if (bpm < 102.0 && bpm * 2.0 <= 198.0) {
+            val tSlow = 60.0 * frameRate / bpm
+            val tFast = tSlow * 0.5
+            val acRatio = acInterp(ac, tFast) / max(1e-6, acInterp(ac, tSlow))
+            val (onSlow, offSlow) = probeOnOff(bpm)
+            val offRatio = offSlow / max(1e-6, onSlow)
+            if (acRatio >= 0.72 && offRatio >= 0.48) {
+                bpm *= 2.0
+            }
+        } else if (bpm > 168.0) {
+            // Check 3: Double-time demotion if alternating beats are nearly silent
+            val halfBpm = bpm * 0.5
+            val (onHalf, offHalf) = probeOnOff(halfBpm)
+            if (offHalf < onHalf * 0.30) {
+                bpm = halfBpm
+            }
+        }
+
+        return bpm
     }
 
     private fun adaptiveNormalize(input: FloatArray, windowHalf: Int): FloatArray {
@@ -489,7 +691,6 @@ object BpmAnalyzer {
 
     private fun runEllisDp(odf: FloatArray, periodFrames: Double): IntArray {
         val n = odf.size
-        // Smooth onset envelope with narrow Gaussian (sigma = period / 32)
         val sigma = max(0.8, periodFrames / 32.0)
         val halfWin = max(1, (sigma * 3.0).roundToInt())
         val kernel = FloatArray(halfWin * 2 + 1) { k ->
@@ -542,7 +743,6 @@ object BpmAnalyzer {
             }
         }
 
-        // Start backtracking from highest score in the last ~2 periods
         val tailStart = max(0, n - (periodFrames * 2.5).roundToInt())
         var bestEnd = n - 1
         var bestEndScore = Double.NEGATIVE_INFINITY
@@ -574,7 +774,6 @@ object BpmAnalyzer {
                 best = i
             }
         }
-        // Parabolic sub-frame refinement around best peak
         if (best in 1 until (odf.size - 1)) {
             val y0 = odf[best - 1].toDouble()
             val y1 = odf[best].toDouble()
@@ -602,7 +801,6 @@ object BpmAnalyzer {
     ): GridFit? {
         if (beatTimes.size < 8) return null
 
-        // Focus on active beats (top 75% by onset strength, ignoring quiet intro/outro)
         val sortedStr = beatStrengths.sortedArray()
         val threshold = sortedStr[(sortedStr.size * 0.25).toInt()] * 0.6
         val activeIndices = ArrayList<Int>(beatTimes.size)
@@ -611,7 +809,6 @@ object BpmAnalyzer {
         }
         if (activeIndices.size < 8) return null
 
-        // Estimate initial period from median consecutive beat interval
         val diffs = ArrayList<Double>(activeIndices.size)
         for (i in 1 until beatTimes.size) {
             val dt = beatTimes[i] - beatTimes[i - 1]
@@ -623,7 +820,6 @@ object BpmAnalyzer {
         diffs.sort()
         val initPeriod = diffs[diffs.size / 2]
 
-        // Pick a strong anchor beat near the middle of active beats
         var bestPhaseCount = -1
         var bestAnchor = beatTimes[activeIndices[activeIndices.size / 2]]
         val sampleStep = max(1, activeIndices.size / 24)
@@ -645,8 +841,12 @@ object BpmAnalyzer {
         var period = initPeriod
         var offset = bestAnchor
         var inlierCount = 0
-        for (iter in 0 until 2) {
-            val tol = if (iter == 0) 0.038 else 0.028
+        for (iter in 0 until 3) {
+            val tol = when (iter) {
+                0 -> 0.040
+                1 -> 0.030
+                else -> 0.025
+            }
             var sw = 0.0
             var sk = 0.0
             var st = 0.0
@@ -676,7 +876,6 @@ object BpmAnalyzer {
             offset = newOffset
         }
 
-        // Recompute inlier ratio across active beats (tolerance ±28ms)
         var finalInliers = 0
         for (bi in activeIndices) {
             val k = ((beatTimes[bi] - offset) / period).roundToInt()
@@ -707,8 +906,7 @@ object BpmAnalyzer {
         var bestDelta = 0.0
         var bestScore = Double.NEGATIVE_INFINITY
 
-        // Sweep ±22ms in 1ms steps to align grid precisely to acoustic onset transients
-        for (ms in -22..22) {
+        for (ms in -25..25) {
             val delta = ms * 0.001
             val start = baseOffset + delta
             var score = 0.0
@@ -748,7 +946,6 @@ object BpmAnalyzer {
         endSec: Double,
     ): DoubleArray {
         val result = ArrayList<Double>(beats.size + 32)
-        // Backward extrapolate into quiet intro so user can count in
         val firstPeriod = if (beats.size >= 4) {
             ((beats[3] - beats[0]) / 3.0).coerceIn(fallbackPeriod * 0.8, fallbackPeriod * 1.2)
         } else {
@@ -764,7 +961,6 @@ object BpmAnalyzer {
         result.addAll(prefix)
         for (b in beats) result.add(b)
 
-        // Forward extrapolate to end of audio
         val lastPeriod = if (beats.size >= 4) {
             ((beats[beats.size - 1] - beats[beats.size - 4]) / 3.0)
                 .coerceIn(fallbackPeriod * 0.8, fallbackPeriod * 1.2)
@@ -794,8 +990,7 @@ object BpmAnalyzer {
             if (f in 1 until (odf.size - 1)) {
                 val total = max(odf[f], max(odf[f - 1], odf[f + 1])).toDouble()
                 val low = max(lowOdf[f], max(lowOdf[f - 1], lowOdf[f + 1])).toDouble()
-                // Beat 1 in 4/4 tends to have strongest combined bass + overall attack
-                residueScores[i % 4] += 0.65 * low + 0.35 * total
+                residueScores[i % 4] += 0.75 * low + 0.25 * total
             }
         }
         var best = 0

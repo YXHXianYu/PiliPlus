@@ -481,7 +481,7 @@ class MetronomeController {
       return;
     }
     final nowWallMs = DateTime.now().millisecondsSinceEpoch;
-    if (!forceSnap && (nowWallMs - _lastPositionSyncWallMs) < 80) {
+    if (!forceSnap && (nowWallMs - _lastPositionSyncWallMs) < 40) {
       return;
     }
     _lastPositionSyncWallMs = nowWallMs;
