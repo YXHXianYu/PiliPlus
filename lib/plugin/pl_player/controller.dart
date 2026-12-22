@@ -907,6 +907,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
   late final liveBuffer = Pref.initLiveBuffer();
 
+  Volume? _lastVolume;
+  int? _lastRotate;
+
   // 配置播放器
   Future<void> _createVideoController(
     DataSource dataSource,
@@ -914,6 +917,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Volume? volume,
     int? rotate,
   ) async {
+    _lastVolume = volume;
+    _lastRotate = rotate;
     isBuffering.value = false;
     _heartDuration = 0;
     danmakuController?.clear();
@@ -972,6 +977,54 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ),
       play: false,
     );
+  }
+
+  /// Switches the active mpv player in-place to locally cached practice files
+  /// so bar-looping runs 100% locally with zero CDN buffering.
+  Future<bool> switchToLocalPracticeFiles({
+    required String videoPath,
+    String? audioPath,
+    Duration? startAt,
+  }) async {
+    final player = _videoPlayerController;
+    if (player == null || isLive) return false;
+
+    final wasPlaying = player.state.playing;
+    final resumePos = startAt ?? player.state.position;
+    final currentRate = playbackSpeed;
+
+    final Map<String, String> extras = {
+      'cache': 'no',
+      'video-rotate': ?_lastRotate?.toString(),
+    };
+
+    String mediaUri = videoPath;
+    if (audioPath != null && audioPath.isNotEmpty) {
+      if (onlyPlayAudio.value) {
+        mediaUri = audioPath;
+      } else {
+        mediaUri =
+            ('edl://'
+            '!no_chapters;'
+            '%${utf8.encode(videoPath).length}%$videoPath;'
+            '!new_stream;!no_chapters;'
+            '%${utf8.encode(audioPath).length}%$audioPath');
+      }
+      audioFilterExtras(_lastVolume, map: extras);
+    }
+
+    await player.open(
+      Media(
+        mediaUri,
+        start: resumePos,
+        extras: extras.isEmpty ? null : extras,
+      ),
+      play: wasPlaying,
+    );
+    if (currentRate != 1.0) {
+      await player.setRate(currentRate);
+    }
+    return true;
   }
 
   Future<void>? refreshPlayer() {

@@ -55,6 +55,7 @@ class MetronomeEngine {
     private var anchorMonoNs: Long = 0L
     private var speed: Double = 1.0
     private var resetCursorFlag: Boolean = true
+    private var fastLockUntilNs: Long = 0L
 
     // Beat schedule configuration (synchronized by [lock])
     private var hasTrack: Boolean = false
@@ -188,16 +189,23 @@ class MetronomeEngine {
             val errSec = posSec - prevEstSec
             val speedChanged = abs(clampedSpeed - this.speed) > 1e-3
             val stateChanged = isPlaying != this.isPlaying
+            val inFastLock = nowNs < this.fastLockUntilNs
+            val hardSnapThreshold = if (inFastLock) 0.028 else 0.055
 
-            if (forceSnap || !this.hasAnchor || stateChanged || speedChanged || !isPlaying || abs(errSec) > 0.055) {
+            if (forceSnap || !this.hasAnchor || stateChanged || speedChanged || !isPlaying || abs(errSec) > hardSnapThreshold) {
                 this.anchorMediaSec = posSec
                 this.anchorMonoNs = nowNs
-                if (forceSnap || !this.hasAnchor || abs(errSec) > 0.055 || !isPlaying) {
+                if (forceSnap || !this.hasAnchor || abs(errSec) > hardSnapThreshold || !isPlaying) {
                     this.resetCursorFlag = true
                 }
+                if (forceSnap || abs(errSec) > 0.055) {
+                    // For 600ms after a loop wrap or seek, converge rapidly to absorb
+                    // any post-seek decoder settle so clicks lock back on within 1-2 frames.
+                    this.fastLockUntilNs = nowNs + 600_000_000L
+                }
             } else if (abs(errSec) > 0.008) {
-                // Smooth PLL correction to absorb IPC/mpv timing jitter without audible stutter
-                this.anchorMediaSec = prevEstSec + errSec * 0.25
+                val gain = if (inFastLock) 0.60 else 0.25
+                this.anchorMediaSec = prevEstSec + errSec * gain
                 this.anchorMonoNs = nowNs
             }
 

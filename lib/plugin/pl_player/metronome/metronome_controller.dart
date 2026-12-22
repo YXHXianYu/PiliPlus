@@ -10,7 +10,8 @@ import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
-import 'package:flutter/services.dart' show MethodChannel, PlatformException;
+import 'package:flutter/services.dart'
+    show MethodCall, MethodChannel, PlatformException;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 
@@ -151,7 +152,11 @@ class MetronomeController {
 
   final PlPlayerController _playerCtr;
 
-  MetronomeController(this._playerCtr);
+  MetronomeController(this._playerCtr) {
+    if (Platform.isAndroid) {
+      _channel.setMethodCallHandler(_handleNativeCall);
+    }
+  }
 
   bool get isSupported => Platform.isAndroid;
 
@@ -161,7 +166,7 @@ class MetronomeController {
   final RxnString warningMessage = RxnString();
   final Rxn<BpmTrackData> trackData = Rxn<BpmTrackData>();
 
-  // Bar-loop state
+  // Bar-loop & local practice cache state
   final RxInt currentBar = 1.obs;
   final RxBool loopEnabled = false.obs;
   final RxnInt loopStartBar = RxnInt();
@@ -170,6 +175,11 @@ class MetronomeController {
   final RxnDouble loopStartSec = RxnDouble();
   final RxnDouble loopEndSec = RxnDouble();
   final RxnInt pendingLoopABar = RxnInt();
+
+  final RxBool isLocalPlayback = false.obs;
+  final RxBool isCachingForPractice = false.obs;
+  final RxDouble cacheProgress = 0.0.obs;
+  final RxString cacheStatusText = ''.obs;
 
   late final RxInt timeSignature =
       (GStorage.setting.get(SettingBoxKey.metronomeTimeSig, defaultValue: 4)
@@ -194,10 +204,32 @@ class MetronomeController {
 
   String? _currentTrackKey;
   int _analysisSeq = 0;
+  int _cacheSeq = 0;
   bool _mutedByMetronome = false;
   int _lastPositionSyncWallMs = 0;
   int _lastSyncedPosMs = -1;
   MetronomeMode? _pendingModeAfterAnalysis;
+
+  Future<void> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onCacheProgress') {
+      final args = call.arguments;
+      if (args is Map) {
+        final key = args['cacheKey'] as String?;
+        if (key != null && key != _currentTrackKey) return;
+        final dl = (args['downloadedBytes'] as num?)?.toDouble() ?? 0.0;
+        final total = (args['totalBytes'] as num?)?.toDouble() ?? 0.0;
+        final dlMb = (dl / (1024 * 1024)).toStringAsFixed(1);
+        if (total > 0) {
+          cacheProgress.value = (dl / total).clamp(0.0, 1.0);
+          final totMb = (total / (1024 * 1024)).toStringAsFixed(1);
+          cacheStatusText.value = '$dlMb / $totMb MB';
+        } else {
+          cacheProgress.value = -1.0;
+          cacheStatusText.value = '$dlMb MB';
+        }
+      }
+    }
+  }
 
   int get beatsPerBar => timeSignature.value > 0 ? timeSignature.value : 4;
 
@@ -219,9 +251,11 @@ class MetronomeController {
   void onTrackChanged() {
     if (!isSupported) return;
     _analysisSeq++;
+    _cacheSeq++;
     _pendingModeAfterAnalysis = null;
     _lastSyncedPosMs = -1;
     _invokeQuiet('cancelAnalyze');
+    _invokeQuiet('cancelPracticeCache');
     _invokeQuiet('clearTrack');
     _restoreMuteIfNeeded();
     clearLoop(showToast: false);
@@ -230,6 +264,10 @@ class MetronomeController {
     errorMessage.value = null;
     warningMessage.value = null;
     currentBar.value = 1;
+    isLocalPlayback.value = _playerCtr.isFileSource;
+    isCachingForPractice.value = false;
+    cacheProgress.value = 0.0;
+    cacheStatusText.value = '';
 
     final key = _computeTrackKey();
     _currentTrackKey = key;
@@ -386,6 +424,7 @@ class MetronomeController {
               },
         'durationSec': durSec,
         'isFileSource': isFile,
+        'cacheKey': key,
       });
 
       if (seq != _analysisSeq || key != _currentTrackKey) return;
@@ -753,7 +792,113 @@ class MetronomeController {
     await setBarLoop(start, end, seekToStart: true);
   }
 
+  /// Downloads current online video+audio DASH streams into temporary local
+  /// `practice_cache` (LRU, max 150 MB) and swaps libmpv in-place to local files
+  /// so AB bar-looping runs with ZERO CDN buffering.
+  Future<bool> ensureLocalPlaybackForLoop({Duration? jumpToPos}) async {
+    if (!isSupported) return false;
+    if (isLocalPlayback.value || _playerCtr.isFileSource) {
+      isLocalPlayback.value = true;
+      return true;
+    }
+    if (isCachingForPractice.value) {
+      SmartDialog.showToast('正在本地缓存练习视频，请稍候...');
+      return false;
+    }
+
+    final guardErr = _validateCurrentSource();
+    if (guardErr != null) {
+      SmartDialog.showToast(guardErr);
+      return false;
+    }
+
+    final key = _computeTrackKey();
+    if (key == null) return false;
+
+    final ds = _playerCtr.dataSource;
+    final durSec = _playerCtr.durationInMilliseconds / 1000.0;
+    final seq = ++_cacheSeq;
+    isCachingForPractice.value = true;
+    cacheProgress.value = 0.0;
+    cacheStatusText.value = '准备下载...';
+
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>(
+        'cacheForPractice',
+        {
+          'cacheKey': key,
+          'videoUrl': ds.videoSource,
+          'audioUrl': ds.audioSource,
+          'headers': <String, String>{
+            'User-Agent': BrowserUa.pc,
+            'Referer': HttpString.baseUrl,
+          },
+          'durationSec': durSec,
+        },
+      );
+
+      if (seq != _cacheSeq || key != _currentTrackKey) return false;
+      if (res == null) {
+        SmartDialog.showToast('本地缓存返回空结果');
+        return false;
+      }
+
+      final videoPath = res['videoPath'] as String?;
+      final audioPath = res['audioPath'] as String?;
+      final fromCache = res['fromCache'] as bool? ?? false;
+      if (videoPath == null || videoPath.isEmpty) {
+        SmartDialog.showToast('本地缓存路径无效');
+        return false;
+      }
+
+      final switched = await _playerCtr.switchToLocalPracticeFiles(
+        videoPath: videoPath,
+        audioPath: audioPath,
+        startAt: jumpToPos,
+      );
+      if (!switched || seq != _cacheSeq || key != _currentTrackKey) {
+        return false;
+      }
+
+      isLocalPlayback.value = true;
+      // Re-apply mute if user is in Metronome Only mode
+      _setOriginalAudioMuted(mode.value == MetronomeMode.metronomeOnly);
+      if (!fromCache) {
+        final mb = ((res['totalBytes'] as num?)?.toDouble() ?? 0) /
+            (1024 * 1024);
+        SmartDialog.showToast('已切换本地缓存（${mb.toStringAsFixed(1)} MB），循环零加载');
+      }
+      return true;
+    } on PlatformException catch (e) {
+      if (seq != _cacheSeq) return false;
+      if (e.code != 'CANCELLED') {
+        SmartDialog.showToast(e.message ?? '本地缓存失败 (${e.code})');
+      }
+      return false;
+    } catch (e) {
+      if (seq != _cacheSeq) return false;
+      SmartDialog.showToast('本地缓存失败：$e');
+      return false;
+    } finally {
+      if (seq == _cacheSeq) {
+        isCachingForPractice.value = false;
+        cacheProgress.value = 0.0;
+        cacheStatusText.value = '';
+      }
+    }
+  }
+
+  void cancelPracticeCache() {
+    if (!isSupported) return;
+    _cacheSeq++;
+    _invokeQuiet('cancelPracticeCache');
+    isCachingForPractice.value = false;
+    cacheProgress.value = 0.0;
+    cacheStatusText.value = '';
+  }
+
   /// Applies a sample-accurate libmpv AB loop aligned to [startBar]..[endBar] (inclusive).
+  /// Automatically caches online streams to local temporary files first for zero-buffering wraps.
   Future<void> setBarLoop(
     int startBar,
     int endBar, {
@@ -781,6 +926,18 @@ class MetronomeController {
       return;
     }
 
+    // Automatically ensure local file playback so B -> A wraps never trigger Bilibili CDN reload
+    final wasAlreadyLocal = isLocalPlayback.value || _playerCtr.isFileSource;
+    if (!wasAlreadyLocal) {
+      final ok = await ensureLocalPlaybackForLoop(
+        jumpToPos: Duration(milliseconds: (aSec * 1000).round()),
+      );
+      if (!ok) return;
+    }
+
+    final activePlayer = _playerCtr.videoPlayerController;
+    if (activePlayer == null) return;
+
     loopStartBar.value = sBar;
     loopEndBar.value = eBar;
     loopStartSec.value = aSec;
@@ -788,15 +945,22 @@ class MetronomeController {
     loopEnabled.value = true;
     pendingLoopABar.value = null;
 
-    // Enable frame/sample-accurate hr-seek + native C-layer mpv AB loop
-    player
+    // Prioritize audio-exact seamless looping: drop stale video frames on wrap if needed
+    activePlayer
       ..setProperty('hr-seek', 'yes')
+      ..setProperty('hr-seek-framedrop', 'yes')
       ..setProperty('ab-loop-a', aSec.toStringAsFixed(4))
       ..setProperty('ab-loop-b', bSec.toStringAsFixed(4));
 
-    final curSec = player.state.position.inMilliseconds / 1000.0;
-    if (seekToStart || curSec < aSec - 0.05 || curSec >= bSec) {
+    final curSec = activePlayer.state.position.inMilliseconds / 1000.0;
+    if (wasAlreadyLocal &&
+        (seekToStart || curSec < aSec - 0.05 || curSec >= bSec)) {
       await _playerCtr.seekTo(Duration(milliseconds: (aSec * 1000).round()));
+    } else {
+      await syncPlayback(
+        forceSnap: true,
+        positionOverride: Duration(milliseconds: (aSec * 1000).round()),
+      );
     }
 
     final barCnt = eBar - sBar + 1;
@@ -1019,10 +1183,13 @@ class MetronomeController {
   void dispose() {
     if (!isSupported) return;
     _analysisSeq++;
+    _cacheSeq++;
     _pendingModeAfterAnalysis = null;
     clearLoop(showToast: false);
     _restoreMuteIfNeeded();
+    _channel.setMethodCallHandler(null);
     _invokeQuiet('cancelAnalyze');
+    _invokeQuiet('cancelPracticeCache');
     _invokeQuiet('setEnabled', {'enabled': false});
     _invokeQuiet('clearTrack');
   }

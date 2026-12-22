@@ -212,6 +212,10 @@ class MetronomePanel extends StatelessWidget {
     final eBar = ctr.loopEndBar.value;
     final pendingA = ctr.pendingLoopABar.value;
     final leadIn = ctr.loopLeadIn.value;
+    final isLocal = ctr.isLocalPlayback.value;
+    final isCaching = ctr.isCachingForPractice.value;
+    final cacheProg = ctr.cacheProgress.value;
+    final cacheText = ctr.cacheStatusText.value;
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -237,7 +241,7 @@ class MetronomePanel extends StatelessWidget {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
@@ -245,12 +249,33 @@ class MetronomePanel extends StatelessWidget {
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Text(
-                  '当前 Bar $curBar',
+                  'Bar $curBar',
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: cs.onSecondaryContainer,
                   ),
                 ),
               ),
+              if (isLocal) ...[
+                const SizedBox(width: 5),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.green.withValues(alpha: 0.2),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Text(
+                    '本地零加载',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: Colors.greenAccent,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
               const Spacer(),
               TextButton(
                 onPressed: ctr.setCurrentBarAsBarOne,
@@ -262,6 +287,44 @@ class MetronomePanel extends StatelessWidget {
               ),
             ],
           ),
+          if (isCaching) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '正在本地缓存练习视频（$cacheText）...',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      LinearProgressIndicator(
+                        value: cacheProg >= 0 ? cacheProg : null,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: ctr.cancelPracticeCache,
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          ] else if (!isLocal) ...[
+            const SizedBox(height: 4),
+            Text(
+              '开启循环时将自动临时缓存当前视频到本地（最多保留 3 首），避免回跳时联网转圈',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
 
           // Quick loop presets: current 1/2/4/8 bars + previous 2/4 bars

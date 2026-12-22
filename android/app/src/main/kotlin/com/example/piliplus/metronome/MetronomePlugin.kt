@@ -25,7 +25,11 @@ class MetronomePlugin(
     private val analyzerExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "PiliBpmAnalyzer").apply { isDaemon = true }
     }
+    private val cacheExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PiliPracticeCache").apply { isDaemon = true }
+    }
     private val currentCancel = AtomicReference<AtomicBoolean?>(null)
+    private val currentCacheCancel = AtomicReference<AtomicBoolean?>(null)
     private val engine = MetronomeEngine()
 
     init {
@@ -59,6 +63,36 @@ class MetronomePlugin(
                 engine.clearTrack()
                 result.success(null)
             }
+            "getPracticeCache" -> {
+                val cacheKey = call.argument<String>("cacheKey") ?: ""
+                val cached = if (cacheKey.isNotEmpty()) {
+                    PracticeCacheManager.getCachedIfReady(context.applicationContext, cacheKey)
+                } else {
+                    null
+                }
+                if (cached != null) {
+                    result.success(
+                        hashMapOf<String, Any?>(
+                            "videoPath" to cached.videoPath,
+                            "audioPath" to cached.audioPath,
+                            "totalBytes" to cached.totalBytes,
+                            "fromCache" to true,
+                        ),
+                    )
+                } else {
+                    result.success(null)
+                }
+            }
+            "cacheForPractice" -> handleCacheForPractice(call, result)
+            "cancelPracticeCache" -> {
+                currentCacheCancel.getAndSet(null)?.set(true)
+                result.success(null)
+            }
+            "clearPracticeCache" -> {
+                currentCacheCancel.getAndSet(null)?.set(true)
+                PracticeCacheManager.clearAll(context.applicationContext)
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
@@ -78,6 +112,7 @@ class MetronomePlugin(
         }
         val expectedDurationSec = (call.argument<Number>("durationSec") ?: 0.0).toDouble()
         val isFileSource = call.argument<Boolean>("isFileSource") ?: false
+        val cacheKey = call.argument<String>("cacheKey")
 
         // Cancel any previously running analysis job
         val cancelFlag = AtomicBoolean(false)
@@ -86,13 +121,22 @@ class MetronomePlugin(
         analyzerExecutor.execute {
             val startMs = System.currentTimeMillis()
             try {
+                // Reuse already-cached local audio.m4s if available (avoids re-downloading!)
+                val cachedAudio = if (!isFileSource && !cacheKey.isNullOrEmpty()) {
+                    PracticeCacheManager.getCachedAudioPath(context.applicationContext, cacheKey)
+                } else {
+                    null
+                }
+                val effectiveSource = cachedAudio ?: source
+                val effectiveIsFile = isFileSource || cachedAudio != null
+
                 val extractor = StreamingOnsetExtractor()
                 val summary = AudioDecoder.decodeToOnsetExtractor(
                     context = context.applicationContext,
-                    source = source,
+                    source = effectiveSource,
                     headers = headers,
                     expectedDurationSec = expectedDurationSec,
-                    isFileSource = isFileSource,
+                    isFileSource = effectiveIsFile,
                     cancelled = cancelFlag,
                     extractor = extractor,
                 )
@@ -171,11 +215,77 @@ class MetronomePlugin(
         result.success(null)
     }
 
+    private fun handleCacheForPractice(call: MethodCall, result: MethodChannel.Result) {
+        val cacheKey = call.argument<String>("cacheKey")
+        val videoUrl = call.argument<String>("videoUrl")
+        val audioUrl = call.argument<String>("audioUrl")
+        if (cacheKey.isNullOrEmpty() || videoUrl.isNullOrEmpty()) {
+            result.error("INVALID_SOURCE", "视频地址为空", null)
+            return
+        }
+        val rawHeaders = call.argument<Map<*, *>>("headers")
+        val headers = HashMap<String, String>()
+        if (rawHeaders != null) {
+            for ((k, v) in rawHeaders) {
+                if (k is String && v is String) headers[k] = v
+            }
+        }
+        val expectedDurationSec = (call.argument<Number>("durationSec") ?: 0.0).toDouble()
+
+        val cancelFlag = AtomicBoolean(false)
+        currentCacheCancel.getAndSet(cancelFlag)?.set(true)
+
+        cacheExecutor.execute {
+            try {
+                val cached = PracticeCacheManager.cacheTrack(
+                    context = context.applicationContext,
+                    cacheKey = cacheKey,
+                    videoUrl = videoUrl,
+                    audioUrl = audioUrl,
+                    headers = headers,
+                    expectedDurationSec = expectedDurationSec,
+                    cancelled = cancelFlag,
+                ) { dl, total ->
+                    if (!cancelFlag.get()) {
+                        mainHandler.post {
+                            try {
+                                channel.invokeMethod(
+                                    "onCacheProgress",
+                                    hashMapOf<String, Any>(
+                                        "cacheKey" to cacheKey,
+                                        "downloadedBytes" to dl,
+                                        "totalBytes" to total,
+                                    ),
+                                )
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+                val payload = hashMapOf<String, Any?>(
+                    "videoPath" to cached.videoPath,
+                    "audioPath" to cached.audioPath,
+                    "totalBytes" to cached.totalBytes,
+                    "fromCache" to cached.fromCache,
+                )
+                mainHandler.post { result.success(payload) }
+            } catch (e: AudioDecoder.AnalysisException) {
+                mainHandler.post { result.error(e.code, e.message, null) }
+            } catch (e: Throwable) {
+                mainHandler.post {
+                    result.error("CACHE_ERROR", "练习缓存失败：${e.message ?: e.javaClass.simpleName}", null)
+                }
+            }
+        }
+    }
+
     fun dispose() {
         currentCancel.getAndSet(null)?.set(true)
+        currentCacheCancel.getAndSet(null)?.set(true)
         channel.setMethodCallHandler(null)
         engine.release()
         analyzerExecutor.shutdownNow()
+        cacheExecutor.shutdownNow()
     }
 
     companion object {
