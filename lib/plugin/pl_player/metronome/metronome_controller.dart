@@ -125,6 +125,24 @@ class MetronomeController {
   static const double minDurationSec = 3.0;
   static const int _maxCacheEntries = 100;
 
+  static int? _cachedNativeSampleRate;
+
+  /// Returns Android hardware native output sample rate (typically 48000 Hz)
+  /// so libmpv can resample all tracks onto the unified FastMixer path.
+  static Future<int> getNativeSampleRate() async {
+    if (!Platform.isAndroid) return 48000;
+    if (_cachedNativeSampleRate != null) return _cachedNativeSampleRate!;
+    try {
+      final rate = await _channel.invokeMethod<int>('getNativeSampleRate');
+      if (rate != null && rate >= 44100 && rate <= 96000) {
+        return _cachedNativeSampleRate = rate;
+      }
+    } catch (e) {
+      if (kDebugMode) debugPrint('getNativeSampleRate failed: $e');
+    }
+    return 48000;
+  }
+
   final PlPlayerController _playerCtr;
 
   MetronomeController(this._playerCtr);
@@ -444,9 +462,6 @@ class MetronomeController {
   }
 
   Future<void> _configureNativeTrack(BpmTrackData data) async {
-    final liveRate =
-        _playerCtr.videoPlayerController?.state.audioParams.sampleRate ?? 0;
-    final sampleRate = liveRate > 0 ? liveRate : data.sourceSampleRate;
     await _invokeQuiet('configureTrack', {
       'isSteady': data.isSteady,
       'bpm': data.customBpm,
@@ -457,7 +472,6 @@ class MetronomeController {
       'downbeatShift': data.downbeatShift,
       'volume': volume.value,
       'manualOffsetMs': manualOffsetMs.value,
-      'sourceSampleRate': sampleRate,
     });
   }
 

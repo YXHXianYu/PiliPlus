@@ -34,6 +34,7 @@ class MetronomePlugin(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "getNativeSampleRate" -> result.success(engine.nativeSampleRate)
             "analyze" -> handleAnalyze(call, result)
             "cancelAnalyze" -> {
                 currentCancel.getAndSet(null)?.set(true)
@@ -141,7 +142,6 @@ class MetronomePlugin(
         val downbeatShift = (call.argument<Number>("downbeatShift") ?: 0).toInt()
         val volume = (call.argument<Number>("volume") ?: 0.85).toFloat()
         val manualOffsetMs = (call.argument<Number>("manualOffsetMs") ?: 0.0).toDouble()
-        val sourceSampleRate = (call.argument<Number>("sourceSampleRate") ?: 0).toInt()
 
         engine.configureTrack(
             isSteady = isSteady,
@@ -153,7 +153,6 @@ class MetronomePlugin(
             downbeatShift = downbeatShift,
             volume = volume,
             manualOffsetMs = manualOffsetMs,
-            sourceSampleRate = sourceSampleRate,
         )
         result.success(null)
     }

@@ -856,6 +856,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       'video-sync': Pref.videoSync,
       if (Platform.isAndroid) 'ao': Pref.audioOutput,
     };
+    if (Platform.isAndroid) {
+      // Unify libmpv audio output onto the device's native hardware sample rate
+      // (typically 48000 Hz) so all videos share the exact same FastMixer path
+      // as MetronomeEngine regardless of whether the source is 44.1kHz or 48kHz.
+      final nativeSr = await MetronomeController.getNativeSampleRate();
+      opt['audio-samplerate'] = nativeSr.toString();
+    }
     final autosync = Pref.autosync;
     if (autosync != '0') {
       opt['autosync'] = autosync;
